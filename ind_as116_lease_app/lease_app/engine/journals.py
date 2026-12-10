@@ -120,13 +120,16 @@ def build_month_journals(res: LeaseResult, month: date, accounts: dict | None = 
             v.dr("INCENTIVE_RECV", a["incentives"], f"{lid}: lease incentives received reduce ROU")
             v.cr("LEASE_LIAB", a["liability"], f"{lid}: PV of lease payments")
             v.cr("PREPAID_RENT", a["prepaid"], f"{lid}: prepaid lease rentals transferred to ROU")
+            v.cr("PREPAID_RENT", a.get("sd_discount", 0),
+                 f"{lid}: security deposit discount (paid before commencement) transferred to ROU")
             v.cr("IDC_CLEARING", a["idc"], f"{lid}: initial direct costs capitalised")
             v.cr("RESTORATION_PROV", a["restoration"], f"{lid}: restoration / dismantling provision")
             v.cr("OTHER_ADJ_CLEARING", a["other_adj"], f"{lid}: other initial adjustments")
         elif ev.kind == "SD_ADDITION":
             v = voucher("SD_ADDITION", ev.event_date, f"{lid}: security deposit {ev.ref} paid", ev.ref)
             v.dr("SD_ASSET", a["fair_value"], f"{lid}: deposit {ev.ref} at fair value")
-            v.dr("ROU_GROSS", a["rou"], f"{lid}: discount on deposit {ev.ref} = prepaid lease payment")
+            v.dr("ROU_GROSS", a["rou"], f"{lid}: deposit {ev.ref} - difference between amount paid and fair "
+                                        "value added to ROU (depreciated over lease term)")
             v.dr("PREPAID_RENT", a["prepaid"], f"{lid}: discount on deposit {ev.ref} (pre-commencement)")
             v.dr("TERM_GAIN_LOSS", a["pnl"], f"{lid}: discount on deposit {ev.ref} (lease not active)")
             v.cr("BANK", a["cash"])

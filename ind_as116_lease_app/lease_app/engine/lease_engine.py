@@ -47,7 +47,7 @@ P_ARREARS, P_END, P_MONTH, P_INIT, P_MODTERM, P_DEPOSIT, P_ADVANCE = 0, 1, 2, 3,
 MONTH_FIELDS = [
     "liab_open", "liab_initial", "liab_interest", "liab_payment", "liab_modification",
     "liab_termination", "liab_close",
-    "rou_gross_open", "rou_accdep_open", "rou_open", "rou_addition", "rou_mod_gross",
+    "rou_gross_open", "rou_accdep_open", "rou_open", "rou_addition", "rou_addition_sd", "rou_mod_gross",
     "rou_mod_accdep", "rou_term_gross", "rou_term_accdep", "rou_depreciation",
     "rou_gross_close", "rou_accdep_close", "rou_close",
     "sd_open", "sd_addition", "sd_unwinding", "sd_refund", "sd_close", "sd_nominal_close",
@@ -199,7 +199,7 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
     st = {
         "L": ZERO, "NET": ZERO, "G_r": ZERO, "active": False, "ended": False,
         "version": v0, "net_reset": ZERO, "t_reset": ZERO, "t_end": ZERO,
-        "pending_prepaid": ZERO, "pay_list": generate_payments(v0),
+        "pending_prepaid": ZERO, "pending_sd": ZERO, "pay_list": generate_payments(v0),
     }
     tranches: list[_Tranche] = []
     exact = {}       # month -> dict of exact accumulators
@@ -293,7 +293,7 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
                     "t_months": t, "discount_factor": dfac, "present_value": pv_p})
             L0 = pv
             others = (D(lease.prepaid) + D(lease.idc) + D(lease.restoration) - D(lease.incentives)
-                      + D(lease.other_adj) + st["pending_prepaid"])
+                      + D(lease.other_adj) + st["pending_prepaid"] + st["pending_sd"])
             st["L"] = L0
             st["NET"] = L0 + others
             st["active"] = True
@@ -306,13 +306,16 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             rb = bucket(rnd, mb)
             rb["liab_initial"] += L0_r
             rb["rou_addition"] += rou_r
+            rb["rou_addition_sd"] += st["pending_sd"]
             events.append(AccountingEvent(instant, "INIT", lease.lease_id, {
                 "rou": rou_r, "liability": L0_r, "prepaid": D(lease.prepaid) + st["pending_prepaid"],
+                "sd_discount": st["pending_sd"],
                 "idc": D(lease.idc), "incentives": D(lease.incentives),
                 "restoration": D(lease.restoration), "other_adj": D(lease.other_adj),
                 "pv_exact": L0}, "Initial recognition of ROU asset and lease liability",
                 initial_workings))
             st["pending_prepaid"] = ZERO
+            st["pending_sd"] = ZERO
             continue
 
         if kind == "END":
@@ -397,18 +400,24 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             bucket(exact, mb)["sd_unwinding"] -= (fv - fv_r)
             amounts = {"cash": nominal, "fair_value": fv_r, "rou": ZERO, "prepaid": ZERO, "pnl": ZERO,
                        "rate": rate, "refund_date": refund_date}
+            # Ind AS 116 / 109: the difference between the deposit paid and its fair value is an
+            # additional lease payment -> added to the ROU asset of the SAME lease and depreciated
+            # (with the rest of the ROU) over the remaining lease term.
             if diff:
                 if st["active"]:
                     st["NET"] += diff
                     st["G_r"] += diff
                     rb["rou_addition"] += diff
+                    rb["rou_addition_sd"] += diff
                     reset_dep(instant)
                     amounts["rou"] = diff
                 elif not st["ended"] and instant < lease.commencement:
-                    st["pending_prepaid"] += diff
+                    st["pending_sd"] += diff          # moved into the ROU on the commencement date
                     amounts["prepaid"] = diff
                 else:
                     amounts["pnl"] = diff
+                    warnings.append(f"{dm.ref}: deposit paid when the lease was not active - discount of "
+                                    f"{diff} taken to P&L (no ROU asset to add it to)")
             events.append(AccountingEvent(instant, "SD_ADDITION", dm.ref, amounts,
                                           f"Security deposit ({dm.kind.lower()})"))
             continue
@@ -558,7 +567,7 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             v["sd_open"] = prev.values["sd_close"]
         v["rou_open"] = v["rou_gross_open"] - v["rou_accdep_open"]
         for k in ("liab_initial", "liab_payment", "liab_modification", "liab_termination",
-                  "rou_addition", "rou_mod_gross", "rou_mod_accdep", "rou_term_gross", "rou_term_accdep",
+                  "rou_addition", "rou_addition_sd", "rou_mod_gross", "rou_mod_accdep", "rou_term_gross", "rou_term_accdep",
                   "sd_addition", "sd_refund", "rent_eligible", "rent_non_lease", "rent_gst", "rent_total"):
             v[k] = rb[k]
         v["liab_close"] = r2(s["L"])
@@ -584,9 +593,18 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
 
     init = next((e for e in events if e.kind == "INIT"), None)
     total_rent = sum((p.eligible_payment for p in effective), ZERO)
+    sd_same_day = sum((e.amounts["rou"] for e in events
+                       if e.kind == "SD_ADDITION" and e.event_date == lease.commencement), ZERO)
+    sd_initial = (init.amounts["sd_discount"] if init else ZERO) + sd_same_day
+    sd_total = sum((r.values["rou_addition_sd"] for r in months), ZERO)
     summary = {
         "initial_liability": init.amounts["liability"] if init else ZERO,
-        "initial_rou": init.amounts["rou"] if init else ZERO,
+        # ROU at commencement INCLUDING the discount on deposits paid on/before commencement
+        "rou_before_sd": (init.amounts["rou"] - init.amounts["sd_discount"]) if init else ZERO,
+        "sd_discount_initial": sd_initial,
+        "initial_rou": ((init.amounts["rou"] - init.amounts["sd_discount"]) + sd_initial) if init else ZERO,
+        "sd_discount_later": sd_total - sd_initial,
+        "sd_discount_total": sd_total,
         "total_lease_payments": total_rent,
         "total_interest": sum((r.values["liab_interest"] for r in months), ZERO),
         "total_depreciation": sum((r.values["rou_depreciation"] for r in months), ZERO),

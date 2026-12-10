@@ -359,7 +359,8 @@ LIAB_COLS = [("liab_open", "Opening lease liability"), ("liab_initial", "Initial
              ("liab_modification", "Modification adjustment"), ("liab_termination", "Termination adjustment"),
              ("liab_close", "Closing lease liability"), ("liab_current", "Current portion"),
              ("liab_non_current", "Non-current portion")]
-ROU_COLS = [("rou_open", "Opening ROU (net)"), ("rou_addition", "Additions"), ("rou_mod_gross", "Modification - gross"),
+ROU_COLS = [("rou_open", "Opening ROU (net)"), ("rou_addition", "Additions"),
+            ("rou_addition_sd", "of which: security deposit discount"), ("rou_mod_gross", "Modification - gross"),
             ("rou_mod_accdep", "Modification - acc. dep."), ("rou_term_gross", "Termination - gross"),
             ("rou_term_accdep", "Termination - acc. dep."), ("rou_depreciation", "Depreciation"),
             ("rou_close", "Closing ROU (net)"), ("rou_gross_close", "Closing gross block"),
@@ -384,7 +385,10 @@ def export_lease_workbook(res: LeaseResult, path, basis_text=""):
             ("Rent-free months", L.rent_free_months), ("Initial lease liability", res.summary["initial_liability"]),
             ("Prepaid lease rentals", L.prepaid), ("Initial direct costs", L.idc),
             ("Restoration provision", L.restoration), ("Lease incentives received", -L.incentives),
-            ("Other initial adjustments", L.other_adj), ("Initial ROU asset", res.summary["initial_rou"]),
+            ("Other initial adjustments", L.other_adj),
+            ("Security deposit discount (paid amount - fair value)", res.summary["sd_discount_initial"]),
+            ("Initial ROU asset (incl. deposit discount)", res.summary["initial_rou"]),
+            ("Deposit discount on later additional deposits", res.summary["sd_discount_later"]),
             ("Total lease payments (accounted)", res.summary["total_lease_payments"]),
             ("Total interest over the lease", res.summary["total_interest"]),
             ("Total depreciation over the lease", res.summary["total_depreciation"])]

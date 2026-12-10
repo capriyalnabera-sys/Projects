@@ -340,6 +340,40 @@ def s15_19_deposits():
            720000 - q2(fv1) - q2(fv2) - (100000 - q2(share)), month_sum(res, "sd_unwinding"), Dec("0.05"))
 
 
+def s25_deposit_discount_in_rou():
+    """Difference between deposit paid and its fair value is added to the ROU of the same lease
+    and depreciated over the lease term (Ind AS 116.24 / Ind AS 109)."""
+    i = Dec(10) / 1200
+    # (a) deposit paid on the commencement date, refund at the end of the 60-month term
+    sd = [DepositMovementInput("SD1", date(2025, 4, 1), "Original", Dec(500000), annual_rate=Dec(10),
+                               expected_refund_date=date(2030, 4, 1))]
+    res = calculate_lease(lease(deposits=sd))
+    v = 1 / (1 + i)
+    L0 = q2(Dec(100000) * (1 - v ** 60) / (1 - v))
+    disc = 500000 - q2(Dec(500000) / (1 + i) ** 60)
+    inp = "Lease 60 months, rent 1,00,000 advance, IBR 10%; deposit 5,00,000 interest-free on commencement"
+    record(25, "Deposit discount added to ROU", "Deposit discount = 5,00,000 - 5,00,000/(1+10%/12)^60", inp,
+           disc, res.summary["sd_discount_initial"])
+    record(25, "Deposit discount added to ROU", "ROU at commencement = lease liability + deposit discount", inp,
+           L0 + disc, res.summary["initial_rou"])
+    record(25, "Deposit discount added to ROU", "Monthly depreciation = (liability + discount) / 60", inp,
+           (L0 + disc) / 60, res.months[1].values["rou_depreciation"], Dec("0.02"))
+    record(25, "Deposit discount added to ROU", "Total depreciation over the term = liability + discount", inp,
+           L0 + disc, month_sum(res, "rou_depreciation"))
+    record(25, "Deposit discount added to ROU", "ROU fully depreciated at lease end", inp, 0,
+           res.months[-1].values["rou_close"])
+    # (b) deposit paid one month BEFORE commencement -> moved into the same ROU at commencement
+    sd2 = [DepositMovementInput("SD2", date(2025, 3, 1), "Original", Dec(500000), annual_rate=Dec(10),
+                                expected_refund_date=date(2030, 4, 1))]
+    res2 = calculate_lease(lease(deposits=sd2))
+    disc2 = 500000 - q2(Dec(500000) / (1 + i) ** 61)
+    inp2 = "Same lease; deposit 5,00,000 paid 1-Mar-2025 (before commencement), refund 1-Apr-2030"
+    record(25, "Deposit discount added to ROU", "Pre-commencement discount included in ROU at commencement", inp2,
+           L0 + disc2, res2.summary["initial_rou"])
+    record(25, "Deposit discount added to ROU", "Total depreciation = liability + discount", inp2,
+           L0 + disc2, month_sum(res2, "rou_depreciation"))
+
+
 def s20_24_portfolio():
     from lease_app.db.database import Database
     from lease_app.db.repository import ValidationError
@@ -390,7 +424,7 @@ def s20_24_portfolio():
 
 ALL = [s01_no_escalation, s02_percentage, s03_absolute, s04_multiple, s05_rent_free, s06_advance, s07_arrears,
        s08_quarterly, s09_mid_month, s10_modification_rent, s11_extension, s12_reduction, s13_full_termination,
-       s14_partial_termination, s15_19_deposits, s20_24_portfolio]
+       s14_partial_termination, s15_19_deposits, s25_deposit_discount_in_rou, s20_24_portfolio]
 
 
 def run_all():

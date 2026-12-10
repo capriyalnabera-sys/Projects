@@ -86,11 +86,20 @@ The defaults are monthly / nominal (IBR ÷ 12). Changing them in Settings change
 ## 7. Security deposits (Ind AS 109 / Ind AS 116)
 
 * **Refundable, interest-free:** fair value = refund ÷ (1 + rate/12)^t (t in months) at the deposit
-  discount rate. The rate is taken from the movement record, then the Settings default, then the lease IBR.
-  The expected refund date defaults to the lease end date. The difference between cash and fair
-  value is a prepaid lease payment added to the **ROU** and depreciated over the remaining term (or
-  held as *Prepaid lease rentals* until commencement). The deposit is unwound to the refund amount
-  by the effective-interest method: Dr Security deposit, Cr Interest income.
+  discount rate. The rate is taken from the movement record, then the Settings default, then the lease
+  IBR. The expected refund date defaults to the lease end date.
+* **Deposit discount → ROU of the same lease:** the difference between the amount paid and the fair
+  value is an additional lease payment (Ind AS 116.24(b)). It is **added to the ROU asset of the same
+  lease** and **depreciated over the lease term** together with the rest of the ROU.
+  * Deposit paid on the commencement date: included in the ROU at commencement.
+  * Deposit paid before commencement: held as *Prepaid lease rentals* and moved into the ROU on the
+    commencement date.
+  * Additional deposit during the lease: added to the ROU on the deposit date and depreciated over
+    the remaining lease term.
+  * The ROU build-up (Lease Master, Lease Calculations, Excel workings) shows this as a separate
+    line, and the ROU schedule has a column "of which: security deposit discount".
+* **Unwinding:** the deposit is unwound to the refund amount by the effective-interest method
+  (Dr Security deposit, Cr Interest income).
 * **Each additional deposit** is a separate tranche with its own fair value and unwinding. It is
   **not** a lease modification.
 * **Refunds** are applied first-in-first-out. The carrying amount of the refunded portion is
@@ -120,8 +129,8 @@ balance before it is saved.
 ## 9. Points for Finance to confirm (judgements)
 
 1. Time basis (monthly). IBR conversion is settled: IBR ÷ 12.
-2. Treatment of the deposit discount as a prepaid lease payment in the ROU. The alternative is a
-   separate prepaid asset.
+2. Treatment of the deposit discount as an addition to the ROU of the same lease, depreciated over
+   the lease term (confirmed by Finance).
 3. The deposit discount rate. Use Settings for a single market rate, or enter one per deposit.
 4. Early refund difference taken to P&L. This is economically equivalent to a revision of expected
    cash flows under Ind AS 109 B5.4.6.

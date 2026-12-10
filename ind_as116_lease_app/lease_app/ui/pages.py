@@ -290,7 +290,9 @@ class LeaseMasterPage(RegisterPage):
         items = [("Initial lease liability", s["initial_liability"]), ("Prepaid lease rentals", L.prepaid),
                  ("Initial direct costs", L.idc), ("Restoration provision", L.restoration),
                  ("Lease incentives (less)", -L.incentives), ("Other adjustments", L.other_adj),
-                 ("Initial ROU asset", s["initial_rou"]), ("Lease term (months)", s["lease_term_months"]),
+                 ("Security deposit discount (paid - fair value)", s["sd_discount_initial"]),
+                 ("Initial ROU asset (incl. deposit discount)", s["initial_rou"]),
+                 ("Deposit discount on later additional deposits", s["sd_discount_later"]), ("Lease term (months)", s["lease_term_months"]),
                  ("Total lease payments", s["total_lease_payments"]), ("Total interest", s["total_interest"]),
                  ("Total depreciation", s["total_depreciation"])]
         warn = "".join(f"<p style='color:#C00000'>⚠ {w}</p>" for w in res.warnings)
@@ -541,7 +543,9 @@ class CalculationsPage(Page):
                  ("Add: prepaid lease rentals", L.prepaid), ("Add: initial direct costs", L.idc),
                  ("Add: restoration / dismantling provision", L.restoration),
                  ("Less: lease incentives received", -L.incentives), ("Add: other adjustments", L.other_adj),
-                 ("Initial ROU asset", s["initial_rou"]),
+                 ("Add: security deposit discount (amount paid - fair value)", s["sd_discount_initial"]),
+                 ("Initial ROU asset (incl. deposit discount)", s["initial_rou"]),
+                 ("Deposit discount on later additional deposits (added to ROU)", s["sd_discount_later"]),
                  ("Total lease payments accounted", s["total_lease_payments"]),
                  ("Total interest", s["total_interest"]), ("Total depreciation", s["total_depreciation"])]
         warn = "".join(f"<p style='color:#C00000'>⚠ {w}</p>" for w in res.warnings)
