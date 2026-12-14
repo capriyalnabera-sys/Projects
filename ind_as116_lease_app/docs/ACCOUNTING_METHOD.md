@@ -161,7 +161,27 @@ The rental entry credits *Lease rent payable*. The actual bank payment is record
 which keeps the lease accounting independent of payment timing. Every voucher is checked to
 balance before it is saved.
 
-## 9. Points for Finance to confirm (judgements)
+## 9. GL reconciliation (Phase 3)
+
+| Account | Schedule figure compared with the GL |
+|---|---|
+| ROU asset – gross block | Closing gross block |
+| Accumulated depreciation – ROU | Closing accumulated depreciation (credit) |
+| Lease liability | Closing lease liability (credit) |
+| Security deposit asset | Closing carrying amount (amortised cost) |
+| Restoration provision | Closing provision (credit) |
+| Interest expense on lease liability | Financial year to date (April to the month) |
+| Depreciation on ROU | Financial year to date |
+| Security deposit interest / unwinding | Financial year to date (credit) |
+| Restoration provision unwinding | Financial year to date |
+
+Signs: debit +, credit −. Difference = GL − schedule. A difference within the tolerance (Settings,
+default Rs 1) is *Matched*; any other difference stays *Open* until it is marked *Explained* or
+*Resolved* with a reason. The schedule figures equal the cumulative total of the monthly journals
+since inception (verified by test 22), so a difference means a GL entry outside the lease
+application or a lease entry not yet posted.
+
+## 10. Points for Finance to confirm (judgements)
 
 1. Time basis (monthly). IBR conversion is settled: IBR ÷ 12.
 2. Treatment of the deposit discount as an addition to the ROU of the same lease, depreciated over
@@ -173,14 +193,16 @@ balance before it is saved.
 6. Mid-month escalations and rent-free dates pro-rated by days (confirmed by Finance); rent-free
    periods agreed in the contract are not modifications (confirmed by Finance).
 7. Restoration provision discount rate: lease field, else the lease IBR, kept constant; remeasured
-   only when the lease end changes. It is not reduced on a partial termination.
-8. Deposit and restoration remeasurements on a change of lease end are adjusted to the ROU.
+   only when the lease end changes. It is not reduced on a partial termination (confirmed by Finance).
+8. Deposit and restoration remeasurements on a change of lease end are adjusted to the ROU
+   (confirmed by Finance).
+9. GL reconciliation tolerance (Settings) and P&L accounts reconciled on a financial-year-to-date basis.
 
-## 10. Not yet in scope
+## 11. Not yet in scope
 
 * Impairment of the ROU, the short-term / low-value exemptions and variable payments.
 * A rent-free period agreed *after* commencement is entered in the same register and recalculates the
   lease from commencement (as instructed: no modification). Journals already approved / posted are
   never changed; if such a period is added late, review the next month's journals.
 * Restoration provision at the natural end of a lease stays in the books (unwinding stops) until the
-  actual cost is booked manually.
+  actual cost is booked manually (or settled through a termination entry).

@@ -106,6 +106,15 @@ class DashboardPage(Page):
         self.picker.month.currentIndexChanged.connect(self.refresh)
         self.picker.year.valueChanged.connect(self.refresh)
 
+    def _recon_card(self, m):
+        rows = self.svc.db.query("SELECT status, difference FROM gl_recon WHERE month=? AND entity=''", (ym(m),))
+        if not rows:
+            return ("GL reconciliation differences", "Not reconciled", f"{self.svc.close.status(m)} month")
+        open_ = [r for r in rows if r["status"] == "Open"]
+        total = sum((abs(D(r["difference"])) for r in rows if r["difference"] and r["status"] != "Matched"), ZERO)
+        return ("GL reconciliation differences", fmt_inr(total, 0),
+                f"{len(open_)} unexplained | month {self.svc.close.status(m)}")
+
     def refresh(self):
         m = self.picker.value()
         snap = self.svc.portfolio_snapshot(m)
@@ -125,6 +134,7 @@ class DashboardPage(Page):
             ("Depreciation (month)", fmt_inr(snap["depreciation"], 0), ""),
             ("Interest (month)", fmt_inr(snap["interest"], 0), f"SD unwinding {fmt_inr(snap['sd_unwinding'], 0)}"),
             ("Lease rentals due (month)", fmt_inr(snap["rent"], 0), ""),
+            self._recon_card(m),
         ]
         for i, (t, v, s) in enumerate(cards):
             self.grid.addWidget(kpi_card(t, v, s), i // 3, i % 3)
@@ -936,6 +946,8 @@ class MonthlyAccountingPage(Page):
             s = self.svc.db.settings()
             xl.export_journals(self.filtered(), path, m, self.svc.calculate_all(), s.get("erp_journal_source", "LEASE"),
                                s.get("company_name", ""))
+            if len(self.filtered()) == len(self.all_lines):
+                self.svc.mark_exported(m)         # month-end step 13 (full export only)
             info(self, "Exported", f"{path}\n\nSheets: Journal lines, ERP upload, Account summary, By journal type, "
                                    "Lease balances.")
 
@@ -943,20 +955,211 @@ class MonthlyAccountingPage(Page):
 # =========================================================================== placeholders for later phases
 class GLReconPage(Page):
     title = "GL Reconciliation"
-    subtitle = "Phase 3: upload monthly GL balances and reconcile against schedule balances."
+    subtitle = ("Upload the month's GL balances (debit +, credit -; P&L accounts as financial-year-to-date) and compare "
+                "them with the lease schedules. Differences above the tolerance in Settings must be explained before the "
+                "month can be closed.")
 
     def __init__(self, app):
         super().__init__(app)
-        self.root.addWidget(hbox(button("Download GL balance upload template", self.template, True)))
-        self.root.addWidget(QLabel("The reconciliation screen (schedule balance vs GL balance, difference, reason, "
-                                   "resolution status) will be delivered in Phase 3 after Phase 1 validation."))
-        self.root.addStretch(1)
+        self.picker = MonthPicker(date(2027, 4, 1))
+        self.entity = QComboBox()
+        self.root.addWidget(hbox(self.picker, "Entity", self.entity, button("Reconcile", self.refresh, True),
+                                 button("Download GL upload template", self.template),
+                                 button("Upload GL balances", self.upload),
+                                 button("Explain / resolve difference", self.explain),
+                                 button("Export reconciliation", self.export)))
+        self.status = QLabel()
+        self.root.addWidget(self.status)
+        self.table = SearchableTable([
+            ("account_code", "Account code", ""), ("account_name", "Account name", ""), ("type", "Type", ""),
+            ("schedule_balance", "Schedule balance", "money"), ("gl_balance", "GL balance", "money"),
+            ("difference", "Difference (GL - schedule)", "money"), ("status", "Resolution status", ""),
+            ("reason", "Reason", ""), ("updated_by", "Reviewed by", ""), ("updated_at", "Reviewed on", "")],
+            search=False)
+        colors = {"Matched": "#E2EFDA", "Open": "#FCE4D6", "Explained": "#FFF2CC", "Resolved": "#E2EFDA"}
+        self.table.model.highlight = lambda r: QColor(colors[r["status"]]) if r.get("status") in colors else None
+        self.root.addWidget(self.table, 1)
+        self.table.view.doubleClicked.connect(lambda _: self.explain())
+        self.picker.month.currentIndexChanged.connect(self.refresh)
+        self.picker.year.valueChanged.connect(self.refresh)
+        self.entity.currentIndexChanged.connect(self.refresh)
+        self.rows = []
+
+    def ent(self):
+        t = self.entity.currentText()
+        return "" if t in ("", "All entities") else t
+
+    def refresh(self):
+        cur = self.entity.currentText()
+        self.entity.blockSignals(True)
+        self.entity.clear()
+        self.entity.addItems(["All entities"] + self.svc.close.entities())
+        if cur:
+            self.entity.setCurrentText(cur)
+        self.entity.blockSignals(False)
+        m = self.picker.value()
+        self.rows = self.svc.close.reconcile(m, self.ent())
+        self.table.set_rows(self.rows)
+        n_gl = sum(1 for r in self.rows if r["gl_balance"] is not None)
+        open_ = [r for r in self.rows if r["status"] == "Open"]
+        tol = self.svc.db.settings().get("recon_tolerance", "1")
+        self.status.setText(f"{m:%B %Y} ({self.svc.close.status(m)}): GL balances for {n_gl} of {len(self.rows)} "
+                            f"accounts; {len(open_)} unexplained difference(s); tolerance Rs {tol}")
 
     def template(self):
-        path = save_file_dialog(self, "GL template", "GL_Balance_Upload_Template.xlsx")
+        path = save_file_dialog(self, "GL template", f"GL_Balance_Upload_{ym(self.picker.value())}.xlsx")
         if path:
-            xl.write_gl_template(path, self.svc.db.accounts())
+            xl.write_gl_template(path, self.svc.db.accounts(), self.picker.value())
             info(self, "Saved", path)
+
+    def upload(self):
+        path = open_file_dialog(self, "Upload GL balances")
+        if not path:
+            return
+        n, errors, report = self.svc.close.import_gl(path)
+        if errors:
+            error(self, "Upload failed - nothing was imported",
+                  "\n".join(f"Row {r}: {m}" for r, m in errors[:12]) + f"\n\nError report: {report}")
+            open_path(report)
+        else:
+            info(self, "GL balances uploaded", f"{n} balance(s) uploaded.")
+        self.refresh()
+
+    def explain(self):
+        row = self.table.selected_row()
+        if not row:
+            return info(self, "Explain", "Select an account first.")
+        if row["status"] in ("Matched", "No GL balance"):
+            return info(self, "Explain", f"{row['account_code']}: {row['status']} - nothing to explain.")
+        status, ok = QInputDialog.getItem(self, "Resolution status", f"{row['account_name']} - difference "
+                                          f"{fmt_inr(row['difference'])}\n\nStatus:", ["Explained", "Resolved", "Open"],
+                                          0, False)
+        if not ok:
+            return
+        reason, ok = QInputDialog.getText(self, "Reason", "Reason for the difference / how it was resolved:",
+                                          text=row.get("reason") or "")
+        if not ok:
+            return
+        try:
+            self.svc.close.explain(self.picker.value(), self.ent(), row["account_key"], reason, status)
+        except ValidationError as e:
+            return error(self, "Explain", "\n".join(e.errors))
+        self.refresh()
+
+    def export(self):
+        m = self.picker.value()
+        path = save_file_dialog(self, "Export reconciliation", f"GL_Reconciliation_{ym(m)}.xlsx")
+        if path:
+            cols = self.table.model.columns
+            xl.export_rows([c[1] for c in cols], [[r.get(c[0]) for c in cols] for r in self.rows], path,
+                           f"GL recon {ym(m)}", ["money" == c[2] and "decimal" or "text" for c in cols])
+            info(self, "Exported", path)
+
+
+class ClosurePage(Page):
+    title = "Month-End Closure"
+    subtitle = ("Work through the 14 steps. 'Run checks' validates the data and generates the monthly schedules; the "
+                "other steps follow from Monthly Accounting and GL Reconciliation. Warnings must be acknowledged. "
+                "A closed month is locked; reopening needs an approver, an approval reference and a reason.")
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.picker = MonthPicker(date(2027, 4, 1))
+        self.root.addWidget(hbox(self.picker, button("Run checks", self.run_checks, True),
+                                 button("Acknowledge warning", self.acknowledge),
+                                 button("Close the month", self.close_month), button("Reopen month", self.reopen),
+                                 None, ))
+        self.state = QLabel()
+        self.state.setObjectName("totals")
+        self.root.addWidget(self.state)
+        self.table = SearchableTable([("step", "Step", "int"), ("name", "Activity", ""), ("status", "Status", ""),
+                                      ("detail", "Result", ""), ("acknowledged", "Warning acknowledged", "")],
+                                     search=False)
+        colors = {"Done": "#E2EFDA", "Warning": "#FFF2CC", "Failed": "#FCE4D6", "Pending": "#F2F2F2"}
+        self.table.model.highlight = lambda r: QColor("#E2EFDA") if r.get("ok") else QColor(colors.get(r["status"],
+                                                                                                         "#ffffff"))
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(self.table)
+        self.hist = QTextBrowser()
+        split.addWidget(self.hist)
+        split.setSizes([460, 200])
+        self.root.addWidget(split, 1)
+        self.picker.month.currentIndexChanged.connect(self.refresh)
+        self.picker.year.valueChanged.connect(self.refresh)
+
+    def refresh(self):
+        m = self.picker.value()
+        me = self.svc.close
+        steps = me.checklist(m)
+        self.table.set_rows(steps)
+        self.table.view.setColumnWidth(3, 620)
+        done = sum(1 for s in steps if s["ok"])
+        self.state.setText(f"{m:%B %Y}: {me.status(m)} - {done} of 14 steps complete"
+                           + (f"   (latest closed month: {me.latest_closed():%B %Y})" if me.latest_closed() else ""))
+        ev = [[e["ts"], e["action"], e["user"], e["approver"] or "", e["reference"] or "", e["reason"] or ""]
+              for e in me.history(m)]
+        arch = [[a["batch_version"], a["archived_at"], a["archived_by"], a["lines"], a["archive_reason"]]
+                for a in me.archived_versions(m)]
+        self.hist.setHtml("<h3>Closing / reopening history</h3>" +
+                          (html_table(["When", "Action", "User", "Approver", "Reference", "Reason"], ev) if ev else
+                           "<i>None</i>") + "<h3>Archived journal versions (kept, never overwritten)</h3>" +
+                          (html_table(["Version", "Archived", "By", "Lines", "Reason"], arch) if arch else "<i>None</i>"))
+
+    def run_checks(self):
+        try:
+            self.svc.close.run_schedules(self.picker.value())
+        except ValidationError as e:
+            return error(self, "Run checks", "\n".join(e.errors))
+        self.refresh()
+
+    def acknowledge(self):
+        row = self.table.selected_row()
+        if not row or row["status"] != "Warning":
+            return info(self, "Acknowledge", "Select a step with status 'Warning'.")
+        remark, ok = QInputDialog.getText(self, "Acknowledge warning",
+                                          f"Step {row['step']} - {row['name']}\n\n{row['detail'][:400]}\n\nRemark:")
+        if not ok:
+            return
+        try:
+            self.svc.close.acknowledge(self.picker.value(), row["step"], remark)
+        except ValidationError as e:
+            return error(self, "Acknowledge", "\n".join(e.errors))
+        self.refresh()
+
+    def close_month(self):
+        m = self.picker.value()
+        if not confirm(self, "Close the month", f"Close {m:%B %Y}? The month will be locked against changes."):
+            return
+        remark, ok = QInputDialog.getText(self, "Close the month", "Closing remark (optional):")
+        if not ok:
+            return
+        try:
+            self.svc.close.close(m, remark)
+        except ValidationError as e:
+            return error(self, "Cannot close", "\n".join(e.errors))
+        info(self, "Closed", f"{m:%B %Y} is closed and locked.")
+        self.refresh()
+
+    def reopen(self):
+        m = self.picker.value()
+        if not confirm(self, "Reopen month", f"Reopen {m:%B %Y}? Its journals will be archived and must be "
+                                             "regenerated, approved and exported again."):
+            return
+        approver, ok = QInputDialog.getText(self, "Reopen", "Approved by (name):")
+        if not ok:
+            return
+        ref, ok = QInputDialog.getText(self, "Reopen", "Approval reference:")
+        if not ok:
+            return
+        reason, ok = QInputDialog.getText(self, "Reopen", "Reason for reopening:")
+        if not ok:
+            return
+        try:
+            self.svc.close.reopen(m, approver, ref, reason)
+        except ValidationError as e:
+            return error(self, "Cannot reopen", "\n".join(e.errors))
+        info(self, "Reopened", f"{m:%B %Y} reopened. Regenerate the journals in Monthly Accounting.")
+        self.refresh()
 
 
 class ReportsPage(Page):
@@ -1006,6 +1209,7 @@ class SettingsPage(Page):
         self.keep = QSpinBox()
         self.keep.setRange(1, 365)
         self.threshold = QLineEdit()
+        self.tolerance = QLineEdit()
         self.source = QLineEdit()
         form.addRow("Company name", self.company)
         form.addRow("Currency", QLabel("INR (₹)"))
@@ -1015,6 +1219,7 @@ class SettingsPage(Page):
         form.addRow("Depreciation method", QLabel("Straight-line over the lease term (prospective on remeasurement)"))
         form.addRow("Default deposit discount rate % p.a.", self.dep_rate)
         form.addRow("Approval threshold (INR)", self.threshold)
+        form.addRow("GL reconciliation tolerance (INR)", self.tolerance)
         form.addRow("ERP journal source code", self.source)
         form.addRow("Automatic daily backup", self.auto_backup)
         form.addRow("Automatic backups to keep", self.keep)
@@ -1040,6 +1245,7 @@ class SettingsPage(Page):
         self.auto_backup.setCurrentText(s.get("auto_backup", "Yes"))
         self.keep.setValue(int(s.get("backup_keep") or 30))
         self.threshold.setText(s.get("approval_threshold", ""))
+        self.tolerance.setText(s.get("recon_tolerance", "1.00"))
         self.source.setText(s.get("erp_journal_source", "LEASE"))
         acc = self.svc.db.accounts()
         self.acc.setRowCount(len(acc))
@@ -1056,8 +1262,14 @@ class SettingsPage(Page):
         new = {"company_name": self.company.text(), "time_basis": self.time_basis.currentText(),
                "rate_basis": self.rate_basis.currentText(), "default_deposit_rate": self.dep_rate.text().strip(),
                "auto_backup": self.auto_backup.currentText(), "backup_keep": str(self.keep.value()),
-               "approval_threshold": self.threshold.text(), "erp_journal_source": self.source.text()}
+               "approval_threshold": self.threshold.text(), "erp_journal_source": self.source.text(),
+               "recon_tolerance": self.tolerance.text().strip() or "1.00"}
         changed = {k: v for k, v in new.items() if s.get(k) != v}
+        locked = {"time_basis", "rate_basis", "default_deposit_rate"} & set(changed)
+        closed = self.svc.close.latest_closed()
+        if locked and closed:
+            return error(self, "Settings", f"Months up to {closed:%B %Y} are closed. Changing the time / rate "
+                                           "convention or the deposit rate would alter closed periods - reopen them first.")
         if not changed:
             return info(self, "Settings", "No changes.")
         reason, ok = QInputDialog.getText(self, "Reason", "Reason / Finance approval reference for this change:")

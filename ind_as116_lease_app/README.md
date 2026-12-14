@@ -4,13 +4,13 @@ This is a standalone, offline desktop application for lease accounting under Ind
 Python, PySide6 (Qt), SQLite and Excel (openpyxl / pandas). It needs no browser, web server, hosting or
 internet connection.
 
-**Status: Phase 2 delivered for validation.**
+**Status: Phase 3 delivered for validation.**
 
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Desktop framework, SQLite database, Excel templates, calculation engine, demo with April 2027 journals | **Delivered** |
 | 2 | Rent-free periods anywhere in the lease and day-level pro-rata; deposit master, below-market interest, forfeiture, refund-date re-estimate; modification approvals, version comparison, restoration provision; one-entry termination settlement, multiple partial terminations; 122 independent checks | **Delivered** |
-| 3 | Month-end closure workflow, GL reconciliation, month lock/reopen | Pending |
+| 3 | GL balance upload and reconciliation (reason, resolution status); 14-step month-end closure; closed months locked; reopening with approval, archived journal versions and audit trail | **Delivered** |
 | 4 | Dashboard, Ind AS 116 disclosures, PDF reports | Pending |
 | 5 | Full test pack, Windows installer packaging | Pending (`build_exe.bat` already works) |
 
@@ -102,6 +102,6 @@ python -m pytest -q tests
 python scripts/build_demo_outputs.py     # rebuilds sample outputs and the test-results workbook
 ```
 
-The tests cover 21 of the 24 required scenarios plus the Phase 2 scenarios 25–38 (122 checks). Scenarios 22–24 (GL reconciliation,
-month closure and reopening) belong to Phase 3. Expected values are computed independently, using
-annuity formulas and explicit roll-forwards in `tests/scenarios.py`.
+The tests cover all 24 required scenarios plus scenarios 25–38 (150 checks). Expected values are
+computed independently, using annuity formulas, explicit roll-forwards and (for the GL reconciliation)
+a ledger rebuilt from every month's journals, in `tests/scenarios.py`.

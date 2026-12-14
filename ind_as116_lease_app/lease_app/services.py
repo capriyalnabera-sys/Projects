@@ -26,6 +26,8 @@ class LeaseService:
         self.repo = Repository(db)
         self._cache = None
         self._cache_version = None
+        from .closing import MonthEnd
+        self.close = MonthEnd(self)
 
     # ------------------------------------------------------------------ inputs
     def basis(self) -> TimeBasis:
@@ -128,6 +130,9 @@ class LeaseService:
 
     def _set_approval(self, reg: str, key: str, status: str, reason: str, **extra):
         rec = self.repo.get(reg, key)
+        if status != "Rejected":
+            from .registers import REGISTERS as _R
+            self.repo.check_period_lock(_R[reg], rec, None)
         old = {k: rec.get(k) for k in ("approval_status", "approved_by", "approved_on", "approval_reference",
                                        "approval_remarks", "impact_amount")}
         new = dict(old, approval_status=status, **extra)
@@ -208,6 +213,8 @@ class LeaseService:
         if self.month_closed(month):
             raise ValidationError([f"{month:%B %Y} is closed. Reopen the month (with approval) to regenerate."])
         existing = self.batch(month)
+        if existing and existing["status"] == "Reopened":
+            regenerate = True            # reopened month: a new version of the journals is generated
         if existing:
             if existing["status"] in ("Approved", "Posted"):
                 raise ValidationError([f"Journals for {month:%B %Y} are already {existing['status']} - "
@@ -229,7 +236,8 @@ class LeaseService:
                      len(self.calculate_all()), json.dumps({k: settings[k] for k in ("time_basis", "rate_basis")}),
                      json.dumps({"lines": len(lines), "debit": str(totals_dr), "credit": str(totals_cr)})))
         run_id = cur.lastrowid
-        cur.execute("DELETE FROM journal_lines WHERE month=? AND status='Draft'", (key,))
+        cur.execute("DELETE FROM journal_lines WHERE month=? AND status IN ('Draft', 'Reopened')", (key,))
+        version = (existing or {}).get("version") or "1"
         for l in lines:
             cur.execute(
                 "INSERT INTO journal_lines(month, accounting_date, lease_id, agreement_no, entity, location, voucher_no,"
@@ -240,8 +248,8 @@ class LeaseService:
                  l.journal_type, l.calc_ref, "Draft"))
         now = datetime.now().isoformat(timespec="seconds")
         cur.execute("INSERT OR REPLACE INTO journal_batches(month, status, calc_run_id, generated_at, generated_by,"
-                    " line_count, total_debit, total_credit) VALUES (?,?,?,?,?,?,?,?)",
-                    (key, "Draft", run_id, now, self.db.user, len(lines), str(totals_dr), str(totals_cr)))
+                    " line_count, total_debit, total_credit, version) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (key, "Draft", run_id, now, self.db.user, len(lines), str(totals_dr), str(totals_cr), version))
         self.db.conn.commit()
         self.db.audit("journal_batches", key, "REGENERATE" if existing else "GENERATE", existing,
                       {"lines": len(lines), "debit": str(totals_dr), "credit": str(totals_cr), "calc_run": run_id},
@@ -256,6 +264,10 @@ class LeaseService:
         b = self.batch(month)
         if not b:
             raise ValidationError(["Generate journals first"])
+        if self.month_closed(month):
+            raise ValidationError([f"{month:%B %Y} is closed - the journal batch cannot be changed."])
+        if b["status"] == "Reopened":
+            raise ValidationError(["The month was reopened - regenerate the journals first."])
         order = ["Draft", "Approved", "Posted"]
         if order.index(status) != order.index(b["status"]) + 1:
             raise ValidationError([f"Batch is {b['status']}; it can only move to the next status in "
@@ -267,6 +279,15 @@ class LeaseService:
         self.db.execute("UPDATE journal_lines SET status=? WHERE month=?", (status, ym(month)))
         self.db.audit("journal_batches", ym(month), status.upper(), {"status": b["status"]}, {"status": status},
                       reason)
+
+    def mark_exported(self, month: date):
+        b = self.batch(month)
+        if not b:
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        self.db.execute("UPDATE journal_batches SET exported_at=?, exported_by=? WHERE month=?",
+                        (now, self.db.user, ym(month)))
+        self.db.audit("journal_batches", ym(month), "EXPORT", None, {"exported_at": now}, "Journals exported")
 
     # ------------------------------------------------------------------ portfolio summaries
     def portfolio_snapshot(self, month: date) -> dict:

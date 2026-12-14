@@ -18,6 +18,13 @@ class ValidationError(Exception):
 
 WORKFLOW_REGISTERS = ("modifications", "terminations")
 
+# lease master fields that do not change any amount - may be edited after a month is closed
+NON_ACCOUNTING_FIELDS = {"agreement_no", "landlord_name", "address", "lease_category", "agreement_start_date",
+                         "renewal_option", "termination_option", "lease_status", "remarks", "location"}
+# date that decides whether a record touches a closed period
+LOCK_DATE_FIELD = {"escalations": "effective_date", "rent_free": "start_date", "modifications": "effective_date",
+                   "terminations": "effective_date", "deposits": "movement_date"}
+
 
 class Repository:
     def __init__(self, db: Database):
@@ -229,6 +236,50 @@ class Repository:
             e.append("Deposit discount rate must be between 0 and 50 % p.a.")
         return e
 
+    # ------------------------------------------------------------------ closed-period lock
+    def latest_closed_end(self):
+        """Last day of the latest closed month (None if no month is closed)."""
+        rows = self.db.query("SELECT MAX(month) m FROM month_status WHERE status='Closed'")
+        if not rows or not rows[0]["m"]:
+            return None
+        y, m = map(int, rows[0]["m"].split("-"))
+        from ..engine.dates import month_end
+        return month_end(date(y, m, 1))
+
+    def check_period_lock(self, reg: Register, new: dict | None, old: dict | None):
+        """Changes that would alter a closed month are refused (Phase 3 month-end lock)."""
+        closed_end = self.latest_closed_end()
+        if closed_end is None or reg.name == "payment_actuals":
+            return
+        msg = (f"Months up to {closed_end:%B %Y} are closed. This change would alter a closed period - reopen the "
+               "month (with approval) first.")
+        if reg.name == "lease_master":
+            dates = [self._d(r.get("commencement_date")) for r in (new, old) if r]
+            if not any(d and d <= closed_end for d in dates):
+                return
+            if old is None:
+                raise ValidationError([msg])
+            if new is None:
+                raise ValidationError([msg])
+            changed = {k for k in reg.keys if (old.get(k) or None) != (new.get(k) or None)}
+            blocked = changed - NON_ACCOUNTING_FIELDS - {"lease_tenure_months"}
+            if blocked:
+                labels = ", ".join(reg.field(k).label for k in sorted(blocked))
+                raise ValidationError([msg, f"Fields affecting the accounts: {labels}"])
+            return
+        if reg.name == "gl_balances":
+            for r in (new, old):
+                if r and r.get("month") and r["month"] <= f"{closed_end:%Y-%m}":
+                    raise ValidationError([msg])
+            return
+        fld = LOCK_DATE_FIELD.get(reg.name)
+        if not fld:
+            return
+        for r in (new, old):
+            d = self._d(r.get(fld)) if r else None
+            if d and d <= closed_end:
+                raise ValidationError([msg])
+
     # ------------------------------------------------------------------ write
     def save(self, reg: Register | str, raw: dict, reason: str = "", original_key=None, system=False) -> str:
         """system=True: trusted internal load (sample data / approval actions) that may set approval fields."""
@@ -254,6 +305,7 @@ class Repository:
         if not is_new and not raw.get(reg.key):
             raw = dict(raw, **{reg.key: original_key})
         values = self.validate(reg, raw, is_new, original_key)
+        self.check_period_lock(reg, values, None if is_new else self.get(reg, original_key))
         now = datetime.now().isoformat(timespec="seconds")
         cols = list(values)
         if is_new:
@@ -286,6 +338,7 @@ class Repository:
             return
         if reg.name in WORKFLOW_REGISTERS and old.get("approval_status") == "Approved":
             raise ValidationError([f"{key} is Approved - withdraw the approval (with a reason) before deleting it."])
+        self.check_period_lock(reg, None, old)
         if reg.name == "lease_master":
             posted = self.db.query("SELECT COUNT(*) n FROM journal_lines WHERE lease_id=? AND status IN ('Approved','Posted')",
                                    (key,))[0]["n"]

@@ -45,6 +45,7 @@ SECTIONS = [
     ("Terminations", pages.TerminationPage),
     ("Security Deposits", pages.DepositPage),
     ("Monthly Accounting", pages.MonthlyAccountingPage),
+    ("Month-End Closure", pages.ClosurePage),
     ("GL Reconciliation", pages.GLReconPage),
     ("Reports", pages.ReportsPage),
     ("Settings", pages.SettingsPage),
@@ -96,5 +97,7 @@ class MainWindow(QMainWindow):
     def goto(self, name):
         for i, (n, _) in enumerate(SECTIONS):
             if n == name:
+                if self.nav.currentRow() == i:
+                    self.pages[i].refresh()       # already showing: refresh anyway
                 self.nav.setCurrentRow(i)
                 return self.pages[i]

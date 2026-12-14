@@ -27,6 +27,7 @@ DEFAULT_SETTINGS = {
     "backup_keep": "30",
     "approval_threshold": "1000000",
     "erp_journal_source": "LEASE",
+    "recon_tolerance": "1.00",
 }
 
 EXTRA_SCHEMA = """
@@ -51,6 +52,19 @@ CREATE INDEX IF NOT EXISTS ix_jl_month ON journal_lines(month);
 CREATE TABLE IF NOT EXISTS month_status (
     month TEXT PRIMARY KEY, status TEXT, closed_at TEXT, closed_by TEXT, reopened_at TEXT,
     reopened_by TEXT, reopen_reason TEXT);
+CREATE TABLE IF NOT EXISTS month_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, month TEXT, ts TEXT, user TEXT, action TEXT, approver TEXT,
+    reference TEXT, reason TEXT);
+CREATE TABLE IF NOT EXISTS close_steps (
+    month TEXT, step INTEGER, ack_by TEXT, ack_at TEXT, ack_remark TEXT, PRIMARY KEY (month, step));
+CREATE TABLE IF NOT EXISTS gl_recon (
+    month TEXT, entity TEXT, account_key TEXT, schedule_balance TEXT, gl_balance TEXT, difference TEXT,
+    reason TEXT, status TEXT, updated_by TEXT, updated_at TEXT, PRIMARY KEY (month, entity, account_key));
+CREATE TABLE IF NOT EXISTS journal_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, month TEXT, batch_version INTEGER, archived_at TEXT, archived_by TEXT,
+    archive_reason TEXT, batch_status TEXT, accounting_date TEXT, lease_id TEXT, entity TEXT, location TEXT,
+    voucher_no TEXT, account_key TEXT, account_code TEXT, account_name TEXT, narration TEXT, debit TEXT,
+    credit TEXT, journal_type TEXT, calc_ref TEXT);
 """
 
 
@@ -95,6 +109,10 @@ class Database:
                 if f.key not in existing:
                     cur.execute(f'ALTER TABLE {reg.table} ADD COLUMN "{f.key}" TEXT')
         cur.executescript(EXTRA_SCHEMA)
+        jb = {r[1] for r in cur.execute("PRAGMA table_info(journal_batches)")}
+        for col in ("exported_at", "exported_by", "version"):
+            if col not in jb:
+                cur.execute(f"ALTER TABLE journal_batches ADD COLUMN {col} TEXT")
         for k, v in DEFAULT_SETTINGS.items():
             cur.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v))
         for k, (code, name) in DEFAULT_ACCOUNTS.items():

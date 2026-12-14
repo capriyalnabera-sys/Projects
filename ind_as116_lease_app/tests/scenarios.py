@@ -641,6 +641,142 @@ def s38_approval_workflow():
     db.close()
 
 
+def s22_24_gl_recon_and_closure():
+    from openpyxl import Workbook
+    from lease_app.db.database import Database
+    from lease_app.db.repository import ValidationError
+    from lease_app.engine.dates import add_months, month_start
+    from lease_app.sample_data import load_sample_data
+    from lease_app.services import LeaseService
+    tmp = tempfile.mkdtemp()
+    db = Database(os.path.join(tmp, "c.sqlite"))
+    svc = LeaseService(db)
+    load_sample_data(svc.repo)
+    me = svc.close
+    apr = date(2027, 4, 1)
+    acc = db.accounts()
+
+    # ---- independent ledger: every month's journals since inception, summed by account (Dr + / Cr -)
+    first = min(r.months[0].month for r in svc.calculate_all().values())
+    ledger, ytd = {}, {}
+    m = first
+    while m <= apr:
+        for l in svc.preview_month(m):
+            ledger[l.account_code] = ledger.get(l.account_code, Dec(0)) + l.debit - l.credit
+            if m >= date(2027, 4, 1):
+                ytd[l.account_code] = ytd.get(l.account_code, Dec(0)) + l.debit - l.credit
+        m = add_months(m, 1)
+    sched = me.schedule_balances(apr)
+    inp = "11 sample leases; GL ledger rebuilt from all monthly journals Apr-2024 to Apr-2027"
+    for key in ("ROU_GROSS", "ROU_ACCDEP", "LEASE_LIAB", "SD_ASSET", "RESTORATION_PROV"):
+        record(22, "GL reconciliation", f"Schedule balance = journal ledger: {key}", inp,
+               ledger.get(acc[key][0], Dec(0)), sched[key])
+    for key in ("INT_EXP", "DEP_EXP", "SD_INT_INC", "RESTORATION_FIN_COST"):
+        record(22, "GL reconciliation", f"YTD schedule = April journals: {key}", inp,
+               ytd.get(acc[key][0], Dec(0)), sched[key])
+
+    # ---- upload GL: equal to the ledger except lease liability short by 5,000
+    gl_file = os.path.join(tmp, "gl.xlsx")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    ws.append(["Month (YYYY-MM) *", "Entity", "Account code *", "Account name", "GL closing balance (Dr + / Cr -) *"])
+    from lease_app.closing import RECON_ACCOUNTS
+    for key, label, kind, _ in RECON_ACCOUNTS:
+        code = acc[key][0]
+        bal = (ledger if kind == "BS" else ytd).get(code, Dec(0))
+        if key == "LEASE_LIAB":
+            bal += 5000
+        ws.append(["2027-04", "", code, label, float(bal)])
+    wb.save(gl_file)
+    n, errs, _ = me.import_gl(gl_file)
+    record(22, "GL reconciliation", "GL rows uploaded", "9 accounts", 9, n)
+    rec = {r["account_key"]: r for r in me.reconcile(apr)}
+    record(22, "GL reconciliation", "Lease liability difference = 5,000", "GL liability 5,000 lower (Cr)", 5000,
+           rec["LEASE_LIAB"]["difference"])
+    record(22, "GL reconciliation", "Other accounts matched (count)", "", 8,
+           sum(1 for r in rec.values() if r["status"] == "Matched"))
+    bad = os.path.join(tmp, "bad.xlsx")
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Month", "Entity", "Account code", "Account name", "GL closing balance"])
+    ws.append(["April", "", "999999", "x", "abc"])
+    wb.save(bad)
+    n2, errs2, report = me.import_gl(bad)
+    record(22, "GL reconciliation", "Invalid GL file rejected with error report (errors found)", "bad month, code, amount",
+           3, len(errs2))
+
+    # ---- month closure
+    inp = "April 2027 month-end closure"
+    blocked = 0
+    try:
+        me.close(apr)
+    except ValidationError:
+        blocked = 1
+    record(23, "Month closure", "Close refused while steps are incomplete (1 = refused)", inp, 1, blocked)
+    me.run_schedules(apr)
+    svc.generate_month(apr)
+    me.explain(apr, "", "LEASE_LIAB", "Rent credit note booked in GL, not yet in lease register", "Explained")
+    svc.set_batch_status(apr, "Approved", "CFO")
+    svc.mark_exported(apr)
+    for st in me.checklist(apr):
+        if st["status"] == "Warning":
+            me.acknowledge(apr, st["step"], "Reviewed")
+    open_steps = [x["step"] for x in me.checklist(apr) if x["step"] < 14 and not x["ok"]]
+    record(23, "Month closure", "Steps 1-13 complete (open steps)", inp, 0, len(open_steps))
+    me.close(apr, "April closed")
+    record(23, "Month closure", "Month status closed (1 = closed)", inp, 1, int(me.status(apr) == "Closed"))
+
+    def refused(fn):
+        try:
+            fn()
+            return 0
+        except ValidationError:
+            return 1
+
+    record(23, "Month closure", "Journal regeneration refused", inp, 1,
+           refused(lambda: svc.generate_month(apr, regenerate=True)))
+    record(23, "Month closure", "Escalation dated in closed period refused", inp, 1, refused(lambda: svc.repo.save(
+        "escalations", {"lease_id": "L0001", "effective_date": "2027-04-15", "escalation_type": "Percentage",
+                        "escalation_pct": "2", "frequency_months": "0"}, "test")))
+    record(23, "Month closure", "Deposit dated in closed period refused", inp, 1, refused(lambda: svc.repo.save(
+        "deposits", {"deposit_ref": "X1", "lease_id": "L0001", "movement_type": "Addition",
+                     "movement_date": "2027-03-01", "amount": "1000", "refundable": "Refundable",
+                     "interest_type": "Interest-free", "approval_status": "Approved"}, "test")))
+    lease = svc.repo.get("lease_master", "L0001")
+    record(23, "Month closure", "Lease rent change refused", inp, 1, refused(lambda: svc.repo.save(
+        "lease_master", dict(lease, monthly_rent="1"), "test", original_key="L0001")))
+    svc.repo.save("lease_master", dict(lease, address="New address"), "test", original_key="L0001")
+    record(23, "Month closure", "Non-accounting field (address) still editable", inp, "New address".__len__(),
+           len(svc.repo.get("lease_master", "L0001")["address"]))
+    svc.repo.save("escalations", {"lease_id": "L0001", "effective_date": "2028-04-15", "escalation_type": "Percentage",
+                                  "escalation_pct": "2", "frequency_months": "0"}, "future change")
+    record(23, "Month closure", "Change dated after the closed period allowed (1 = saved)", inp, 1,
+           int(any(r["effective_date"] == "2028-04-15" for r in svc.repo.list_rows("escalations", "L0001"))))
+
+    # ---- reopen
+    inp = "Reopen April 2027 with approval"
+    record(24, "Month reopening", "Reopen without approver / reference refused", inp, 1,
+           refused(lambda: me.reopen(apr, "", "", "")))
+    lines_before = len(svc.stored_lines(apr))
+    me.reopen(apr, "CFO", "CFO/2027/05/03", "Rent credit note to be recorded")
+    record(24, "Month reopening", "Status after reopening (1 = reopened)", inp, 1, int(me.status(apr) == "Reopened"))
+    arch = me.archived_versions(apr)
+    record(24, "Month reopening", "Closed journals archived, not overwritten (lines)", inp, lines_before,
+           arch[0]["lines"] if arch else 0)
+    record(24, "Month reopening", "Reopen logged with approver and reference (1 = logged)", inp, 1,
+           int(any(e["action"] == "REOPEN" and e["approver"] == "CFO" for e in me.history(apr))))
+    svc.repo.save("escalations", {"lease_id": "L0001", "effective_date": "2027-04-15", "escalation_type": "Percentage",
+                                  "escalation_pct": "2", "frequency_months": "0"}, "after reopening")
+    svc.invalidate()
+    new_lines = svc.generate_month(apr)
+    record(24, "Month reopening", "Journals regenerated as version 2 (version)", inp, 2,
+           int(svc.batch(apr)["version"]))
+    record(24, "Month reopening", "Regenerated journals balance", inp, sum((l.debit for l in new_lines), Dec(0)),
+           sum((l.credit for l in new_lines), Dec(0)))
+    db.close()
+
+
 def s20_24_portfolio():
     from lease_app.db.database import Database
     from lease_app.db.repository import ValidationError
@@ -684,9 +820,7 @@ def s20_24_portfolio():
         blocked = 1
     record(21, "Monthly journal generation", "Duplicate generation blocked after approval (1 = blocked)", inp, 1, blocked)
     db.close()
-    for no, name in ((22, "GL reconciliation"), (23, "Month closure"), (24, "Month reopening")):
-        RESULTS.append({"no": no, "scenario": name, "check": "Scheduled for Phase 3", "input": "",
-                        "expected": None, "actual": None, "difference": None, "status": "Phase 3"})
+
 
 
 ALL = [s01_no_escalation, s02_percentage, s03_absolute, s04_multiple, s05_rent_free, s06_advance, s07_arrears,
@@ -695,7 +829,7 @@ ALL = [s01_no_escalation, s02_percentage, s03_absolute, s04_multiple, s05_rent_f
        s27_mid_month_rent_free, s28_mid_month_escalation, s29_30_interest_bearing_deposits, s31_forfeiture,
        s32_33_remeasure_deposit_and_restoration, s34_multiple_modifications, s35_multiple_partial_terminations,
        s36_partial_termination_scales_escalation, s37_full_termination_settlement, s38_approval_workflow,
-       s20_24_portfolio]
+       s20_24_portfolio, s22_24_gl_recon_and_closure]
 
 
 def run_all():

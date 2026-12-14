@@ -26,7 +26,8 @@ All data is stored in one local SQLite file:
 | Terminations | Full and partial terminations with the same approval buttons. A full termination can settle the deposit refund, forfeiture and restoration provision in one entry |
 | Security Deposits | Tab 1: original and additional deposits, refunds and forfeitures (bottom panel: tranche-wise fair-value working). Tab 2: **Security Deposit Master** - summary per lease as at any month, and the deposit calculation report (Excel) |
 | Monthly Accounting | Select a month and year, click **Generate monthly entries**, filter by lease, entity, location, journal type and status, then view the lines, the account-wise summary and the opening/closing balances. **Approve**, **Mark as posted**, **Export Excel / ERP** |
-| GL Reconciliation | GL upload template (the full screen comes in Phase 3) |
+| Month-End Closure | The 14-step checklist for a month: run checks, acknowledge warnings, close, reopen (with approval). Shows the closing / reopening history and archived journal versions |
+| GL Reconciliation | Upload GL balances, compare with the schedules (schedule balance, GL balance, difference), record the reason and resolution status, export |
 | Reports | Consolidated schedules and master-data export (disclosures and PDF come in Phase 4) |
 | Settings | Accounting conventions, deposit rate, backup options, journal account mapping, sample data, all templates |
 | Backup and Restore | Back up now, restore, export all data, and the audit trail (user, time, previous and revised values, reason) |
@@ -64,6 +65,35 @@ To correct inputs after a Draft has been generated, change the records and click
    accounts and locked.
 3. To change an approved record, click **Withdraw approval** (reason required). This is blocked once
    journals from its effective month have been approved or posted.
+
+## Month-end closure (Phase 3)
+
+1. **Month-End Closure** → choose the month → **Run checks** (steps 2–8: validates the lease master,
+   escalations and payment schedules, lists deposits, modifications and terminations, and records a
+   calculation run of the monthly schedules).
+2. **Monthly Accounting** → **Generate monthly entries** (step 9).
+3. **GL Reconciliation** → **Download GL upload template**, fill in the GL closing balances, then
+   **Upload GL balances** (step 10). Balance-sheet accounts: month-end balance. P&L accounts:
+   financial-year-to-date. Debit +, credit −. A sample file is in
+   `sample_data/GL_Balances_April_2027_sample.xlsx` (it has two deliberate differences).
+4. For every difference above the tolerance (Settings), select it → **Explain / resolve difference**
+   → status *Explained* or *Resolved* with the reason (step 11).
+5. **Monthly Accounting** → **Approve** (step 12) → **Export Excel / ERP** of all lines (step 13).
+6. Back on **Month-End Closure**: any step showing *Warning* must be selected and
+   **Acknowledged** with a remark. When steps 1–13 are green, click **Close the month** (step 14).
+   Months are closed in order.
+
+**After closing**, the month is locked: its journals cannot be regenerated or re-approved, and any
+record dated in a closed month (escalation, rent-free period, deposit, modification, termination,
+GL balance) cannot be added, changed, deleted or approved. On the lease master only non-accounting
+fields (address, landlord, remarks, status…) can still be edited. Settings that change the
+calculations (time / rate basis, deposit rate) are locked too. Records dated after the closed
+months can be entered normally.
+
+**Reopening** (latest closed month only): **Reopen month** → approver name, approval reference and
+reason are mandatory. The closed journals are archived as a numbered version (never overwritten),
+and the month must be regenerated, approved, exported and closed again. Every close / reopen is
+logged with user, time, approver, reference and reason.
 
 ## Controls
 

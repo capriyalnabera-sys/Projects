@@ -89,6 +89,25 @@ def write_demo_note(svc, month, lines):
     (ROOT / "docs" / "DEMO_APRIL_2027.md").write_text("\n".join(out), encoding="utf-8")
 
 
+def write_sample_gl(svc, month, path):
+    """Sample GL upload for the demo: equal to the schedules except two deliberate differences."""
+    from decimal import Decimal
+    from openpyxl import Workbook
+    from lease_app.closing import RECON_ACCOUNTS
+    sched = svc.close.schedule_balances(month)
+    acc = svc.db.accounts()
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    ws.append(["Month (YYYY-MM) *", "Entity", "Account code *", "Account name", "GL closing balance (Dr + / Cr -) *"])
+    for key, label, kind, _ in RECON_ACCOUNTS:
+        bal = sched[key] + {"LEASE_LIAB": Decimal(5000), "DEP_EXP": Decimal("-1250.50")}.get(key, Decimal(0))
+        ws.append([f"{month:%Y-%m}", "", acc[key][0], acc[key][1], float(bal)])
+    for col, w in zip("ABCDE", (16, 18, 14, 50, 30)):
+        ws.column_dimensions[col].width = w
+    wb.save(path)
+
+
 def main():
     out = ROOT / "sample_data" / "outputs"
     out.mkdir(parents=True, exist_ok=True)
@@ -111,6 +130,7 @@ def main():
     xl.export_all_master_data(svc.repo, ROOT / "sample_data" / "Sample_Lease_Data.xlsx")
     xl.write_all_templates(ROOT / "templates", svc.repo)
     write_demo_note(svc, apr, lines)
+    write_sample_gl(svc, apr, ROOT / "sample_data" / "GL_Balances_April_2027_sample.xlsx")
     db.close()
     for f in (ROOT / "sample_data" / "backups").glob("*"):
         f.unlink()

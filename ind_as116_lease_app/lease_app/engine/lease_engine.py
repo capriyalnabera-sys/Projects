@@ -393,9 +393,8 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             st["active"] = False
             st["ended"] = True
             if st["prov_active"]:
-                st["prov_active"] = False     # provision reaches the expected cost at lease end
-                warnings.append(f"Restoration provision {r2(st['P'])} at lease end - settle it with the "
-                                "actual restoration cost")
+                st["prov_active"] = False     # provision reaches the expected cost at lease end; it stays
+                                              # in the books until the actual restoration cost is booked
             continue
 
         if kind == "PAY":
@@ -525,8 +524,6 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
                 c_r = r2(c)
                 rb["sd_forfeit"] += c_r
                 amounts.update(deposit_forfeit=taken, deposit_forfeit_carrying=c_r)
-            if sd_nominal() > D("0.005"):
-                warnings.append(f"{t.ref}: deposit balance {r2(sd_nominal())} still outstanding after termination")
             gain_r = L_r - (G_r - A_r) - X + prov_gain
             amounts["gain_loss"] = gain_r
             e["liab_termination"] -= L_b
@@ -668,6 +665,10 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             push_payments(new_pay)
             push(new_end + timedelta(days=1), P_END, "END", nv.version_no)
             continue
+
+    if st["version"].version_no == -1 and sd_nominal() > D("0.005"):
+        warnings.append(f"Lease terminated but security deposit {r2(sd_nominal())} has not been refunded / "
+                        "forfeited - record it in the Security Deposit register")
 
     # ---- build rounded monthly rows
     months: list[MonthRow] = []

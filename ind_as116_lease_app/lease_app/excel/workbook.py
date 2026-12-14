@@ -117,16 +117,27 @@ def write_template(reg: Register, path, example_rows=None):
     return path
 
 
-def write_gl_template(path, accounts: dict):
+def write_gl_template(path, accounts: dict, month=None):
+    from ..closing import RECON_ACCOUNTS
+    month_txt = f"{month:%Y-%m}" if month else "2027-04"
     wb = Workbook()
     ws = wb.active
     ws.title = "Data"
     _header(ws, 1, ["Month (YYYY-MM) *", "Entity", "Account code *", "Account name", "GL closing balance (Dr + / Cr -) *"],
             [REQ_FILL, None, REQ_FILL, None, REQ_FILL])
-    for key in ("ROU_GROSS", "ROU_ACCDEP", "LEASE_LIAB", "INT_EXP", "DEP_EXP", "SD_ASSET", "SD_INT_INC"):
-        code, name = accounts[key]
-        ws.append(["2027-04", "ABC Retail Pvt Ltd", code, name, None])
+    for key, label, kind, _ in RECON_ACCOUNTS:
+        code, name = accounts.get(key, ("", label))
+        ws.append([month_txt, "", code, name, None])
     _autosize(ws)
+    ins = wb.create_sheet("Instructions")
+    for line in ["GL balance upload - one row per account (and entity, if you reconcile by entity).",
+                 "Balance sheet accounts: closing balance at month end.",
+                 "P&L accounts (interest, depreciation, deposit income, restoration unwinding): financial-year-to-date "
+                 "balance (April to the month).",
+                 "Sign: debit balances positive, credit balances negative (e.g. lease liability -75,00,000).",
+                 "Entity blank = the whole company. A new upload for the same month and entity replaces the earlier one."]:
+        ins.append([line])
+    ins.column_dimensions["A"].width = 120
     wb.save(path)
     return path
 
