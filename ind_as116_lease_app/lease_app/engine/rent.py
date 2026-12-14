@@ -8,8 +8,10 @@ from its effective date every *frequency* months until the next rule's effective
 (or lease end).  Rules are applied in date order on the rent then in force, so
 percentage and absolute escalations can be freely mixed.
 
-An escalation applies from the first lease month that starts on or after its effective
-date (escalation dates should normally coincide with a lease-month start).
+Mid-month changes are pro-rated by days within the lease month: if an escalation (or a
+rent-free period) starts on the 16th of a 30-day month, 15 days are charged at the old rent
+and 15 days at the new rent.  Rent-free periods can fall anywhere in the lease term; they are
+part of the contractual payment profile and are therefore not lease modifications.
 
 Payment periods
 ---------------
@@ -88,7 +90,7 @@ class TermsVersion:
     frequency_months: int
     timing: str
     annual_rate: Decimal
-    rent_free_end: Optional[date] = None
+    rent_free: list = field(default_factory=list)   # RentFreePeriod list (absolute dates)
     gst_rate: Decimal = ZERO
     non_lease_monthly: Decimal = ZERO
     label: str = "Original"
@@ -98,7 +100,7 @@ class TermsVersion:
         self.steps = expand_steps(self.rules, self.base_rent, self.anchor, self.end_date)
 
     def rent_at(self, d: date) -> Decimal:
-        """Contractual monthly rent (ignoring rent-free) for a lease month starting on d."""
+        """Contractual monthly rent (ignoring rent-free) in force on day d."""
         rent = D(self.base_rent)
         for s in self.steps:
             if s.step_date <= d:
@@ -106,6 +108,39 @@ class TermsVersion:
             else:
                 break
         return rent
+
+    def waiver_at(self, d: date) -> Decimal:
+        """Rent-free / waiver % applying on day d (0 = full rent payable)."""
+        pct = ZERO
+        for rf in self.rent_free:
+            if rf.start_date <= d <= rf.end_date:
+                pct = max(pct, D(rf.waiver_pct))
+        return min(pct, D(100))
+
+    def month_amounts(self, ms: date, nxt: date):
+        """Rent and non-lease charge for the lease month [ms, nxt), pro-rated by days for
+        mid-month escalations, rent-free periods and a broken final month."""
+        stop = min(nxt, self.end_date + timedelta(days=1))
+        month_days = D((nxt - ms).days)
+        points = {ms, stop}
+        for s in self.steps:
+            if ms < s.step_date < stop:
+                points.add(s.step_date)
+        for rf in self.rent_free:
+            for x in (rf.start_date, rf.end_date + timedelta(days=1)):
+                if ms < x < stop:
+                    points.add(x)
+        pts = sorted(points)
+        rent = ZERO
+        free_days = 0
+        for a, b in zip(pts, pts[1:]):
+            days = D((b - a).days)
+            waiver = self.waiver_at(a)
+            rent += self.rent_at(a) * days / month_days * (1 - waiver / 100)
+            if waiver > 0:
+                free_days += (b - a).days
+        nl = D(self.non_lease_monthly) * D((stop - ms).days) / month_days
+        return r2(rent), r2(nl), free_days
 
 
 @dataclass
@@ -125,6 +160,7 @@ class Payment:
     non_lease: Decimal
     gst: Decimal
     version_label: str = ""
+    rent_free_days: int = 0
 
     @property
     def total_payable(self) -> Decimal:
@@ -137,22 +173,15 @@ class Payment:
 
 
 def generate_payments(v: TermsVersion) -> list[Payment]:
-    months = []  # (month_start, rent, rent_free_flag, fraction_flag)
+    months = []  # (month_start, contractual rent at start, rent charged, rent-free days, non-lease)
     j = 0
     while True:
         ms = add_months(v.anchor, j)
         if ms > v.end_date:
             break
         nxt = add_months(v.anchor, j + 1)
-        contractual = v.rent_at(ms)
-        free = v.rent_free_end is not None and ms < v.rent_free_end
-        if nxt - timedelta(days=1) <= v.end_date:
-            frac = D(1)
-        else:
-            frac = D((v.end_date - ms).days + 1) / D((nxt - ms).days)
-        rent = ZERO if free else r2(contractual * frac)
-        nl = r2(D(v.non_lease_monthly) * frac)
-        months.append((ms, contractual, rent, free, nl))
+        rent, nl, free_days = v.month_amounts(ms, nxt)
+        months.append((ms, v.rent_at(ms), rent, free_days, nl))
         j += 1
 
     payments = []
@@ -169,6 +198,6 @@ def generate_payments(v: TermsVersion) -> list[Payment]:
         due = start if v.timing == "Advance" else end
         payments.append(Payment(v.version_no, p + 1, start, end, due, v.timing, prev_rent, revised,
                                 revised - prev_rent, len(chunk), sum(1 for c in chunk if c[3]),
-                                eligible, nl, gst, v.label))
-        prev_rent = chunk[-1][1]
+                                eligible, nl, gst, v.label, sum(c[3] for c in chunk)))
+        prev_rent = v.rent_at(end)
     return payments

@@ -31,6 +31,10 @@ DEFAULT_ACCOUNTS = {
     "GST_INPUT": ("180100", "GST input tax credit"),
     "NONLEASE_EXP": ("730100", "Non-lease components (CAM / maintenance)"),
     "TERM_PAYABLE": ("210600", "Lease termination payable"),
+    "RESTORATION_FIN_COST": ("710200", "Finance cost - unwinding of restoration provision"),
+    "RESTORATION_PAYABLE": ("210700", "Restoration cost payable"),
+    "SD_INT_RECV": ("170300", "Interest receivable on security deposits"),
+    "SD_FORFEIT_EXP": ("730200", "Security deposit forfeited / adjusted by landlord"),
 }
 
 JOURNAL_TYPES = {
@@ -44,6 +48,9 @@ JOURNAL_TYPES = {
     "MODIFICATION": ("LEASE_MODIFICATION", "MD"),
     "PARTIAL_TERMINATION": ("LEASE_TERMINATION", "PT"),
     "TERMINATION": ("LEASE_TERMINATION", "TR"),
+    "SD_FORFEIT": ("SD_FORFEITURE", "SF"),
+    "SD_CONTRACT_INTEREST": ("SD_CONTRACT_INTEREST", "SI"),
+    "RESTORATION": ("RESTORATION_UNWINDING", "RU"),
 }
 
 
@@ -133,6 +140,10 @@ def build_month_journals(res: LeaseResult, month: date, accounts: dict | None = 
             v.dr("PREPAID_RENT", a["prepaid"], f"{lid}: discount on deposit {ev.ref} (pre-commencement)")
             v.dr("TERM_GAIN_LOSS", a["pnl"], f"{lid}: discount on deposit {ev.ref} (lease not active)")
             v.cr("BANK", a["cash"])
+        elif ev.kind == "SD_FORFEIT":
+            v = voucher("SD_FORFEIT", ev.event_date, f"{lid}: security deposit {ev.ref} forfeited", ev.ref)
+            v.dr("SD_FORFEIT_EXP", a["carrying"])
+            v.cr("SD_ASSET", a["carrying"], f"{lid}: carrying amount of deposit forfeited")
         elif ev.kind == "SD_REFUND":
             v = voucher("SD_REFUND", ev.event_date, f"{lid}: security deposit refund {ev.ref}", ev.ref)
             v.dr("BANK", a["cash"])
@@ -148,6 +159,10 @@ def build_month_journals(res: LeaseResult, month: date, accounts: dict | None = 
             v.cr("ROU_GROSS", a["rou_gross_decrease"], f"{lid}: proportionate decrease in ROU (scope)")
             v.dr("ROU_GROSS", a["rou_remeasurement"], f"{lid}: remeasurement adjusted to ROU")
             v.cr("LEASE_LIAB", a["liability_change"], f"{lid}: remeasurement of lease liability")
+            v.dr("SD_ASSET", a.get("sd_remeasurement", 0),
+                 f"{lid}: deposit remeasured for revised refund date (adjusted to ROU)")
+            v.cr("RESTORATION_PROV", a.get("prov_remeasurement", 0),
+                 f"{lid}: restoration provision remeasured for revised lease end (adjusted to ROU)")
             v.cr("TERM_PAYABLE", a["termination_payment"], f"{lid}: termination payment")
             v.cr(gl, a["gain_loss"], f"{lid}: gain / (loss) on {ev.description.lower()}")
         elif ev.kind == "TERMINATION":
@@ -156,6 +171,16 @@ def build_month_journals(res: LeaseResult, month: date, accounts: dict | None = 
             v.dr("ROU_ACCDEP", a["rou_accdep"], f"{lid}: derecognise accumulated depreciation")
             v.cr("ROU_GROSS", a["rou_gross"], f"{lid}: derecognise ROU gross block")
             v.cr("TERM_PAYABLE", a["termination_payment"], f"{lid}: termination payment")
+            if a.get("restoration_provision") is not None:
+                v.dr("RESTORATION_PROV", a["restoration_provision"], f"{lid}: restoration provision settled")
+                v.cr("RESTORATION_PAYABLE", a["restoration_settlement"], f"{lid}: actual restoration cost")
+            if a.get("deposit_refund"):
+                v.dr("BANK", a["deposit_refund"], f"{lid}: security deposit refunded on termination")
+                v.cr("SD_ASSET", a["deposit_refund_carrying"], f"{lid}: carrying amount of deposit refunded")
+                v.cr("SD_REFUND_DIFF", a["deposit_refund_difference"], f"{lid}: early refund - unamortised discount")
+            if a.get("deposit_forfeit"):
+                v.dr("SD_FORFEIT_EXP", a["deposit_forfeit_carrying"], f"{lid}: deposit forfeited on termination")
+                v.cr("SD_ASSET", a["deposit_forfeit_carrying"], f"{lid}: carrying amount of deposit forfeited")
             v.cr("TERM_GAIN_LOSS", a["gain_loss"], f"{lid}: gain / (loss) on termination")
         else:
             continue
@@ -185,6 +210,20 @@ def build_month_journals(res: LeaseResult, month: date, accounts: dict | None = 
         v.dr("NONLEASE_EXP", sum((p.non_lease for p in pays), ZERO), f"{lid}: non-lease component")
         v.dr("GST_INPUT", sum((p.gst for p in pays), ZERO), f"{lid}: GST on rent")
         v.cr("RENT_PAYABLE", sum((p.total_payable for p in pays), ZERO), f"{lid}: rent payable to landlord")
+        lines.extend(v.lines)
+    # 5a. restoration provision unwinding (Ind AS 37)
+    if val["prov_unwinding"]:
+        v = voucher("RESTORATION", me, f"{lid}: unwinding of restoration provision for {mlabel}",
+                    f"{lid}/PROV/{ym(month)}")
+        v.dr("RESTORATION_FIN_COST", val["prov_unwinding"])
+        v.cr("RESTORATION_PROV", val["prov_unwinding"])
+        lines.extend(v.lines)
+    # 5b. contractual interest on interest-bearing deposits
+    if val["sd_contract_interest"]:
+        v = voucher("SD_CONTRACT_INTEREST", me, f"{lid}: contractual interest on security deposit for {mlabel}",
+                    f"{lid}/SDI/{ym(month)}")
+        v.dr("SD_INT_RECV", val["sd_contract_interest"])
+        v.cr("SD_INT_INC", val["sd_contract_interest"])
         lines.extend(v.lines)
     # 5. deposit unwinding
     if val["sd_unwinding"]:

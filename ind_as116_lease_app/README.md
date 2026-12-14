@@ -4,13 +4,12 @@ This is a standalone, offline desktop application for lease accounting under Ind
 Python, PySide6 (Qt), SQLite and Excel (openpyxl / pandas). It needs no browser, web server, hosting or
 internet connection.
 
-**Status: Phase 1 delivered for validation.** Phases 2–5 will start only after the Phase 1
-calculations have been validated.
+**Status: Phase 2 delivered for validation.**
 
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Desktop framework, SQLite database, Excel templates, calculation engine, demo with April 2027 journals | **Delivered** |
-| 2 | Hardening of escalations, deposits, modifications and terminations (engine already supports the demo cases) | Pending validation |
+| 2 | Rent-free periods anywhere in the lease and day-level pro-rata; deposit master, below-market interest, forfeiture, refund-date re-estimate; modification approvals, version comparison, restoration provision; one-entry termination settlement, multiple partial terminations; 122 independent checks | **Delivered** |
 | 3 | Month-end closure workflow, GL reconciliation, month lock/reopen | Pending |
 | 4 | Dashboard, Ind AS 116 disclosures, PDF reports | Pending |
 | 5 | Full test pack, Windows installer packaging | Pending (`build_exe.bat` already works) |
@@ -92,7 +91,7 @@ docs/                           accounting method, user manual, demo note, test 
 * Excel templates: `templates/`.
 * Accounting method and judgements: `docs/ACCOUNTING_METHOD.md`.
 * User manual, including backup and restore: `docs/USER_MANUAL.md`.
-* Demo walk-through with April 2027 figures: `docs/PHASE1_DEMO_APRIL_2027.md`.
+* Demo walk-through with April 2027 figures: `docs/DEMO_APRIL_2027.md`.
 * Test results (input, independent expected value, actual, difference, pass/fail):
   `docs/Accounting_Test_Results.xlsx`.
 
@@ -103,6 +102,6 @@ python -m pytest -q tests
 python scripts/build_demo_outputs.py     # rebuilds sample outputs and the test-results workbook
 ```
 
-The tests cover 21 of the 24 required scenarios with 66 checks. Scenarios 22–24 (GL reconciliation,
+The tests cover 21 of the 24 required scenarios plus the Phase 2 scenarios 25–38 (122 checks). Scenarios 22–24 (GL reconciliation,
 month closure and reopening) belong to Phase 3. Expected values are computed independently, using
 annuity formulas and explicit roll-forwards in `tests/scenarios.py`.

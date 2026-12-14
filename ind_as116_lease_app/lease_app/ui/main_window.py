@@ -38,6 +38,7 @@ SECTIONS = [
     ("Dashboard", pages.DashboardPage),
     ("Lease Master", pages.LeaseMasterPage),
     ("Rent Escalation", pages.EscalationPage),
+    ("Rent-Free Periods", pages.RentFreePage),
     ("Payment Schedule", pages.PaymentSchedulePage),
     ("Lease Calculations", pages.CalculationsPage),
     ("Modifications", pages.ModificationPage),

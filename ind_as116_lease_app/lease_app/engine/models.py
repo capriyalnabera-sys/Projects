@@ -28,6 +28,16 @@ class EscalationRule:
 
 
 @dataclass
+class RentFreePeriod:
+    """Contractual rent-free (or rent-waiver) period - anywhere in the lease term.
+    It is part of the agreed payment profile, so it is NOT a lease modification."""
+    start_date: date
+    end_date: date                   # inclusive
+    waiver_pct: Decimal = Decimal(100)
+    ref: str = ""
+
+
+@dataclass
 class ModificationInput:
     ref: str
     effective_date: date
@@ -55,18 +65,24 @@ class TerminationInput:
     termination_payment: Decimal = ZERO
     revised_monthly_rent: Optional[Decimal] = None
     revised_rate: Optional[Decimal] = None
+    # settlement of related balances in the same termination entry (full termination)
+    deposit_refund: Decimal = ZERO          # cash refunded by the landlord on termination
+    deposit_forfeit: Decimal = ZERO         # deposit retained / adjusted by the landlord
+    settle_restoration: bool = False
+    restoration_settlement: Decimal = ZERO  # actual restoration cost paid / payable
 
 
 @dataclass
 class DepositMovementInput:
     ref: str
     movement_date: date
-    kind: str                        # "Original" | "Addition" | "Refund"
+    kind: str                        # "Original" | "Addition" | "Refund" | "Forfeiture"
     amount: Decimal
     refundable: bool = True
     interest_free: bool = True
     annual_rate: Optional[Decimal] = None
     expected_refund_date: Optional[date] = None
+    contract_rate: Decimal = ZERO    # interest the landlord pays on the deposit, % p.a.
 
 
 @dataclass
@@ -94,3 +110,5 @@ class LeaseInput:
     entity: str = ""
     location: str = ""
     landlord: str = ""
+    rent_free_periods: list = field(default_factory=list)
+    restoration_rate: Optional[Decimal] = None   # blank = lease IBR

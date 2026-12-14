@@ -10,6 +10,15 @@ L0006  Chennai store     - full termination effective 1 April 2027 + deposit ref
 L0007  Hyderabad kiosk   - new lease commencing April 2027 with IDC, incentive, restoration,
                            quarterly arrears
 L0008  Noida office      - partial termination (40 % area surrendered) April 2027
+L0009  Kolkata store     - Phase 2: rent-free period in the middle of the lease (16-Apr to 15-Jun-2027)
+                           and a mid-month escalation (11-Apr) - both pro-rated by days;
+                           interest-bearing deposit at 4 % (below the 9 % market rate)
+L0010  Ahmedabad w/house - Phase 2: two partial terminations (25 % Apr-2027, 20 % Oct-2027) with a
+                           fixed-amount escalation scaled down, then an extension (Jan-2028) that
+                           remeasures the deposit refund date and the restoration provision
+L0011  Jaipur store      - Phase 2: full termination Apr-2027 settling deposit refund, deposit
+                           forfeiture and the restoration provision in one entry
+MOD-L0001-01 is left 'Pending approval' to demonstrate the approval workflow.
 """
 from __future__ import annotations
 
@@ -58,6 +67,25 @@ LEASES = [
          payment_frequency="Quarterly", payment_timing="Arrears", monthly_rent="60000", security_deposit="180000",
          discount_rate="9.25", initial_direct_costs="50000", lease_incentives="25000",
          restoration_provision="100000", remarks="New lease Apr-2027"),
+    dict(lease_id="L0009", agreement_no="AGR/KOL/2026/009", landlord_name="South City Properties",
+         location="Kolkata - Prince Anwar Shah Rd", address="Shop 18, South City Mall, Kolkata",
+         lease_category="Retail store", agreement_start_date="2026-03-15", commencement_date="2026-04-01",
+         lease_end_date="2032-03-31", payment_frequency="Monthly", payment_timing="Advance", monthly_rent="140000",
+         security_deposit="840000", discount_rate="9",
+         remarks="Rent-free 16-Apr-2027 to 15-Jun-2027 (renovation); 5% escalation every 11-Apr"),
+    dict(lease_id="L0010", agreement_no="AGR/AMD/2025/010", landlord_name="Sanand Logistics LLP",
+         location="Ahmedabad - Sanand warehouse", address="Plot 22, GIDC Sanand, Ahmedabad",
+         lease_category="Warehouse", agreement_start_date="2025-03-01", commencement_date="2025-04-01",
+         lease_end_date="2030-03-31", payment_frequency="Monthly", payment_timing="Advance", monthly_rent="200000",
+         security_deposit="1200000", discount_rate="9.5", restoration_provision="300000",
+         restoration_discount_rate="8",
+         remarks="Partial terminations Apr-2027 and Oct-2027; extended to Mar-2033 from Jan-2028"),
+    dict(lease_id="L0011", agreement_no="AGR/JAI/2024/011", landlord_name="World Trade Park Jaipur",
+         location="Jaipur - Malviya Nagar", address="Shop G-7, World Trade Park, Jaipur", lease_category="Retail store",
+         agreement_start_date="2024-03-15", commencement_date="2024-04-01", lease_end_date="2031-03-31",
+         payment_frequency="Monthly", payment_timing="Advance", monthly_rent="80000", security_deposit="240000",
+         discount_rate="9", restoration_provision="150000",
+         remarks="Terminated 1-Apr-2027: deposit refund + forfeiture + restoration settled in one entry"),
     dict(lease_id="L0008", agreement_no="AGR/NOI/2025/008", landlord_name="Logix Infotech Park", location="Noida - Sector 62",
          address="Tower B, 5th floor, Sector 62, Noida", lease_category="Office",
          agreement_start_date="2025-03-20", commencement_date="2025-04-01", lease_end_date="2032-03-31",
@@ -65,7 +93,16 @@ LEASES = [
          discount_rate="9", remarks="40% area surrendered w.e.f. 1-Apr-2027"),
 ]
 
+RENT_FREE = [
+    dict(lease_id="L0009", start_date="2027-04-16", end_date="2027-06-15", waiver_pct="100",
+         remarks="Rent-free during store renovation (agreed in the original agreement)", agreement_ref="Clause 9.2"),
+]
+
 ESCALATIONS = [
+    dict(lease_id="L0009", effective_date="2027-04-11", escalation_type="Percentage", escalation_pct="5",
+         frequency_months="12", remarks="5% every 11-Apr (mid-month - pro-rated)", agreement_ref="Clause 4"),
+    dict(lease_id="L0010", effective_date="2026-04-01", escalation_type="Absolute Amount", escalation_amount="10000",
+         frequency_months="12", remarks="Rs 10,000 p.m. every April", agreement_ref="Clause 5"),
     dict(lease_id="L0001", effective_date="2026-04-01", escalation_type="Percentage", escalation_pct="5",
          frequency_months="12", remarks="5% p.a. compounding", agreement_ref="Clause 4.2"),
     dict(lease_id="L0002", effective_date="2026-07-01", escalation_type="Absolute Amount", escalation_amount="12500",
@@ -87,6 +124,13 @@ ESCALATIONS = [
 ]
 
 DEPOSITS = [
+    dict(deposit_ref="SD-L0009-01", lease_id="L0009", movement_type="Original", movement_date="2026-04-01",
+         amount="840000", interest_type="Interest-bearing", contract_interest_rate="4", discount_rate="9",
+         remarks="Landlord pays 4% p.a. - below the 9% market rate"),
+    dict(deposit_ref="SD-L0010-01", lease_id="L0010", movement_type="Original", movement_date="2025-04-01",
+         amount="1200000"),
+    dict(deposit_ref="SD-L0011-01", lease_id="L0011", movement_type="Original", movement_date="2024-04-01",
+         amount="240000"),
     dict(deposit_ref="SD-L0001-01", lease_id="L0001", movement_type="Original", movement_date="2025-04-01", amount="600000"),
     dict(deposit_ref="SD-L0002-01", lease_id="L0002", movement_type="Original", movement_date="2025-07-01", amount="750000"),
     dict(deposit_ref="SD-L0003-01", lease_id="L0003", movement_type="Original", movement_date="2025-10-01",
@@ -106,6 +150,16 @@ DEPOSITS = [
 ]
 
 MODIFICATIONS = [
+    dict(mod_ref="MOD-L0010-01", lease_id="L0010", effective_date="2028-01-01", modification_type="Lease extension",
+         reason="Extension of the remaining warehouse area", revised_end_date="2033-03-31",
+         keep_existing_escalations="Yes", separate_lease="No", area_reduction_pct="0",
+         accounting_assessment="Extension - remeasure liability at revised IBR; deposit refund date and restoration "
+                               "provision follow the new lease end (adjusted to ROU).",
+         revised_discount_rate="10", approval_status="Approved", approval_reference="CFO/2027/12/05"),
+    dict(mod_ref="MOD-L0001-01", lease_id="L0001", effective_date="2027-10-01", modification_type="Rent change",
+         reason="Rent renegotiation proposed by landlord", revised_monthly_rent="120000",
+         keep_existing_escalations="Yes", separate_lease="No", area_reduction_pct="0",
+         accounting_assessment="Rent change - remeasure liability (46(b))", approval_status="Pending approval"),
     dict(mod_ref="MOD-L0005-01", lease_id="L0005", effective_date="2027-04-01", modification_type="Lease extension",
          reason="Store performing well - term extended by 3 years",
          original_terms="Expiry 31-Mar-2030; rent Rs 1,59,000 p.m. (FY27-28 after 6% escalation); IBR 9%",
@@ -120,6 +174,16 @@ MODIFICATIONS = [
 ]
 
 TERMINATIONS = [
+    dict(term_ref="TRM-L0010-01", lease_id="L0010", effective_date="2027-04-01", termination_type="Partial",
+         partial_pct="25", termination_reason="Surrender of 25% of warehouse area", termination_payment="0",
+         approval_reference="CFO/2027/03/18", approval_status="Approved"),
+    dict(term_ref="TRM-L0010-02", lease_id="L0010", effective_date="2027-10-01", termination_type="Partial",
+         partial_pct="20", termination_reason="Further surrender of 20% of remaining area", termination_payment="25000",
+         approval_reference="CFO/2027/09/20", approval_status="Approved"),
+    dict(term_ref="TRM-L0011-01", lease_id="L0011", effective_date="2027-04-01", termination_type="Full",
+         termination_reason="Store closure", termination_payment="50000", deposit_refund_on_termination="160000",
+         deposit_forfeited_on_termination="80000", settle_restoration="Yes", restoration_settlement_amount="175000",
+         approval_reference="BOD/2027/03/28", approval_status="Approved"),
     dict(term_ref="TRM-L0006-01", lease_id="L0006", effective_date="2027-04-01", termination_type="Full",
          termination_reason="Store closure - mutual termination", termination_payment="180000",
          settlement_amount="0", approval_reference="BOD/2027/03/14", approval_status="Approved"),
@@ -136,18 +200,21 @@ def load_sample_data(repo: Repository) -> int:
             continue
         repo.save("lease_master", {**COMMON, **row}, "Sample data")
         n += 1
-    for reg, rows in (("escalations", ESCALATIONS), ("deposits", DEPOSITS), ("modifications", MODIFICATIONS),
-                      ("terminations", TERMINATIONS)):
+    for reg, rows in (("escalations", ESCALATIONS), ("rent_free", RENT_FREE), ("deposits", DEPOSITS),
+                      ("modifications", MODIFICATIONS), ("terminations", TERMINATIONS)):
         existing = repo.list_rows(reg)
         for row in rows:
-            if reg == "escalations":
-                if any(r["lease_id"] == row["lease_id"] and r["effective_date"] == row["effective_date"] for r in existing):
+            if reg in ("escalations", "rent_free"):
+                dkey = "effective_date" if reg == "escalations" else "start_date"
+                if any(r["lease_id"] == row["lease_id"] and r[dkey] == row[dkey] for r in existing):
                     continue
             elif repo.get(reg, row[repo_key(reg)]):
                 continue
             base = {"refundable": "Refundable", "interest_type": "Interest-free", "approval_status": "Approved"} \
                 if reg == "deposits" else {}
-            repo.save(reg, {**base, **row}, "Sample data")
+            if reg in ("modifications", "terminations") and row.get("approval_status") == "Approved":
+                base = {"approved_by": "Sample data", "approved_on": row["effective_date"]}
+            repo.save(reg, {**base, **row}, "Sample data", system=True)
     return n
 
 

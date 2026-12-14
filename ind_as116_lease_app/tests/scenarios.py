@@ -18,7 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lease_app.engine.dates import TimeBasis  # noqa: E402
 from lease_app.engine.lease_engine import calculate_lease  # noqa: E402
 from lease_app.engine.models import (DepositMovementInput, EscalationRule, LeaseInput, ModificationInput,  # noqa: E402
-                                     TerminationInput)
+                                     RentFreePeriod, TerminationInput)
+from lease_app.engine.journals import build_month_journals  # noqa: E402
 
 getcontext().prec = 40
 TOL = Dec("0.05")
@@ -374,6 +375,272 @@ def s25_deposit_discount_in_rou():
            L0 + disc2, month_sum(res2, "rou_depreciation"))
 
 
+# ============================================================================ Phase 2
+I10 = Dec(10) / 1200          # monthly rate at IBR 10 % (IBR / 12)
+
+
+def ev_of(res, ref):
+    return next(e for e in res.events if e.ref == ref and e.kind != "INIT")
+
+
+def s26_mid_lease_rent_free():
+    rf = [RentFreePeriod(date(2027, 4, 1), date(2027, 6, 30), Dec(100))]
+    res = calculate_lease(lease(rent_free_periods=rf))
+    rents = [Dec(0) if k in (24, 25, 26) else Dec(100000) for k in range(60)]
+    inp = "Rent-free Apr-Jun 2027 (months 25-27) agreed in the contract; rent 1,00,000 advance, IBR 10%"
+    record(26, "Rent-free period mid-lease", "Initial liability = PV excluding the 3 rent-free months", inp,
+           pv(list(enumerate(rents)), 10), res.summary["initial_liability"])
+    record(26, "Rent-free period mid-lease", "Payments Apr-Jun 2027", inp, 0,
+           sum((r.values["liab_payment"] for r in res.months[24:27]), Dec(0)))
+    record(26, "Rent-free period mid-lease", "No modification accounted (versions after original)", inp, 0,
+           len(res.versions) - 1 + sum(1 for e in res.events if e.kind == "MODIFICATION"))
+
+
+def s27_mid_month_rent_free():
+    rf = [RentFreePeriod(date(2027, 4, 16), date(2027, 5, 15), Dec(100))]
+    res = calculate_lease(lease(rent_free_periods=rf))
+    apr, may = q2(Dec(100000) * 15 / 30), q2(Dec(100000) * 16 / 31)
+    rents = [Dec(100000)] * 60
+    rents[24], rents[25] = apr, may
+    inp = "Rent-free 16-Apr-2027 to 15-May-2027 (mid-month)"
+    record(27, "Mid-month rent-free (pro-rata)", "April 2027 rent = 1,00,000 x 15/30", inp, apr,
+           res.payments[24].eligible_payment)
+    record(27, "Mid-month rent-free (pro-rata)", "May 2027 rent = 1,00,000 x 16/31", inp, may,
+           res.payments[25].eligible_payment)
+    record(27, "Mid-month rent-free (pro-rata)", "Initial lease liability", inp, pv(list(enumerate(rents)), 10),
+           res.summary["initial_liability"])
+
+
+def s28_mid_month_escalation():
+    res = calculate_lease(lease(escalations=[EscalationRule(date(2026, 4, 16), "Percentage", Dec(5))]))
+    apr = q2(Dec(100000) * 15 / 30 + Dec(105000) * 15 / 30)
+    inp = "5% escalation effective 16-Apr-2026 (mid-month), monthly advance"
+    record(28, "Mid-month escalation (pro-rata)", "April 2026 rent = 15 days old + 15 days new rent", inp, apr,
+           res.payments[12].eligible_payment)
+    record(28, "Mid-month escalation (pro-rata)", "May 2026 rent = 1,05,000", inp, 105000,
+           res.payments[13].eligible_payment)
+    rents = [Dec(100000)] * 12 + [apr] + [Dec(105000)] * 47
+    record(28, "Mid-month escalation (pro-rata)", "Initial lease liability", inp, pv(list(enumerate(rents)), 10),
+           res.summary["initial_liability"])
+    resq = calculate_lease(lease(frequency_months=3,
+                                 escalations=[EscalationRule(date(2025, 5, 16), "Percentage", Dec(5))]))
+    q1 = Dec(100000) + q2(Dec(100000) * 15 / 31 + Dec(105000) * 16 / 31) + Dec(105000)
+    record(28, "Mid-month escalation (pro-rata)", "Quarterly: first quarter with escalation on 16-May", inp, q1,
+           resq.payments[0].eligible_payment)
+
+
+def s29_30_interest_bearing_deposits():
+    n, ref_date = Dec(600000), date(2030, 4, 1)
+    sd = [DepositMovementInput("B1", date(2025, 4, 1), "Original", n, True, False, Dec(10), ref_date,
+                               contract_rate=Dec(4))]
+    res = calculate_lease(lease(deposits=sd))
+    i, c = I10, Dec(4) / 1200
+    vT = 1 / (1 + i) ** 60
+    fv = n * (vT + c * (1 - vT) / i)
+    inp = "Deposit 6,00,000 earning 4% p.a. (market 10%), refund after 60 months"
+    record(29, "Below-market interest deposit", "Fair value = PV of refund + PV of 4% interest at 10%", inp, fv,
+           ev_of(res, "B1").amounts["fair_value"])
+    record(29, "Below-market interest deposit", "Discount added to ROU = 6,00,000 - fair value", inp, n - q2(fv),
+           ev_of(res, "B1").amounts["rou"])
+    record(29, "Below-market interest deposit", "Monthly contractual interest = 6,00,000 x 4%/12", inp, 2000,
+           res.months[1].values["sd_contract_interest"])
+    record(29, "Below-market interest deposit", "Month 1 unwinding = FV x 10%/12 - contractual interest", inp,
+           q2(fv) * i - 2000, res.months[0].values["sd_unwinding"], Dec("0.02"))
+    sd2 = [DepositMovementInput("B2", date(2025, 4, 1), "Original", n, True, False, Dec(10), ref_date,
+                                contract_rate=Dec(10))]
+    res2 = calculate_lease(lease(deposits=sd2))
+    inp2 = "Deposit 6,00,000 earning 10% p.a. = market rate"
+    record(30, "Interest-bearing deposit at market rate", "No discount - carried at 6,00,000", inp2, n,
+           ev_of(res2, "B2").amounts["fair_value"])
+    record(30, "Interest-bearing deposit at market rate", "Monthly contractual interest = 5,000", inp2, 5000,
+           res2.months[5].values["sd_contract_interest"])
+
+
+def s31_forfeiture():
+    sd = [DepositMovementInput("F0", date(2025, 4, 1), "Original", Dec(600000), annual_rate=Dec(10),
+                               expected_refund_date=date(2030, 4, 1)),
+          DepositMovementInput("F1", date(2028, 4, 1), "Forfeiture", Dec(200000))]
+    res = calculate_lease(lease(deposits=sd))
+    carry = Dec(200000) / (1 + I10) ** 24
+    inp = "Deposit 6,00,000 (refund Apr-2030); 2,00,000 forfeited by landlord on 1-Apr-2028"
+    record(31, "Deposit forfeiture", "Carrying amount forfeited = 2,00,000 / (1+10%/12)^24", inp, carry,
+           ev_of(res, "F1").amounts["carrying"])
+    lines = build_month_journals(res, date(2028, 4, 1))
+    record(31, "Deposit forfeiture", "Forfeiture expensed in the April 2028 journal", inp, q2(carry),
+           sum((l.debit for l in lines if l.journal_type == "SD_FORFEITURE"), Dec(0)))
+
+
+def _t(start, end):
+    """Months between two dates: whole months + days / days in the next month (independent)."""
+    k = (end.year - start.year) * 12 + end.month - start.month
+    if end.day < start.day:
+        k -= 1
+    from lease_app.engine.dates import add_months as _am
+    a = _am(start, k)
+    b = _am(start, k + 1)
+    return Dec(k) + Dec((end - a).days) / Dec((b - a).days)
+
+
+def s32_33_remeasure_deposit_and_restoration():
+    n = Dec(500000)
+    sd = [DepositMovementInput("R1", date(2025, 4, 1), "Original", n, annual_rate=Dec(10))]   # follows lease end
+    mod = ModificationInput("EXT", date(2027, 4, 1), "Lease extension", revised_end_date=date(2033, 3, 31))
+    res = calculate_lease(lease(deposits=sd, modifications=[mod], restoration=Dec(200000), restoration_rate=Dec(8)))
+    a = ev_of(res, "EXT").amounts
+    before = n / (1 + I10) ** _t(date(2027, 4, 1), date(2030, 3, 31))
+    after = n / (1 + I10) ** _t(date(2027, 4, 1), date(2033, 3, 31))
+    inp = "Deposit 5,00,000 refundable at lease end; lease extended from Mar-2030 to Mar-2033 w.e.f. Apr-2027"
+    record(32, "Deposit refund date follows extension", "Deposit remeasured (original rate, new refund date)", inp,
+           after - before, a["sd_remeasurement"])
+    record(32, "Deposit refund date follows extension", "Deposit remeasurement adjusted to ROU", inp,
+           before - after, a["rou_adj_deposit"])
+    record(32, "Deposit refund date follows extension", "No gain / loss on the extension", inp, 0, a["gain_loss"])
+    j = Dec(8) / 1200
+    inp2 = "Restoration provision 2,00,000 (PV) unwound at 8%; same extension"
+    record(33, "Restoration provision", "Provision after 12 months = 2,00,000 x (1+8%/12)^12", inp2,
+           Dec(200000) * (1 + j) ** 12, res.months[11].values["prov_close"])
+    p_b = Dec(200000) * (1 + j) ** 24
+    p_new = p_b * (1 + j) ** 36 / (1 + j) ** 72
+    record(33, "Restoration provision", "Remeasured for new lease end (adjusted to ROU)", inp2, p_new - p_b,
+           a["prov_remeasurement"])
+    record(33, "Restoration provision", "Provision at new lease end = expected cost", inp2,
+           p_b * (1 + j) ** 36, res.months[-1].values["prov_close"], Dec("0.05"))
+    base = calculate_lease(lease(restoration=Dec(200000), restoration_rate=Dec(8)))
+    record(33, "Restoration provision", "Total unwinding over 60 months = 2,00,000 x ((1+8%/12)^60 - 1)", inp2,
+           Dec(200000) * ((1 + j) ** 60 - 1), base.summary["restoration_unwinding_total"])
+    lines = build_month_journals(base, date(2025, 4, 1))
+    record(33, "Restoration provision", "Month 1 unwinding journal = 2,00,000 x 8%/12", inp2, Dec(200000) * j,
+           sum((l.debit for l in lines if l.journal_type == "RESTORATION_UNWINDING"), Dec(0)))
+
+
+def s34_multiple_modifications():
+    m1 = ModificationInput("M1", date(2026, 4, 1), "Lease extension", revised_monthly_rent=Dec(110000),
+                           revised_end_date=date(2031, 3, 31), revised_rate=Dec(11))
+    m2 = ModificationInput("M2", date(2027, 4, 1), "Payment frequency change", revised_monthly_rent=Dec(120000),
+                           revised_rate=Dec(12), revised_frequency_months=3, revised_timing="Arrears")
+    res = calculate_lease(lease(modifications=[m1, m2]))
+    l1 = pv([(k, 110000) for k in range(60)], 11)
+    l_b2 = rollforward(l1, {k: Dec(110000) for k in range(60)}, 11, 12, "Advance")
+    r12 = Dec(1) + Dec(12) / 1200
+    l2 = sum((Dec(360000) / r12 ** (3 * q) for q in range(1, 17)), Dec(0))
+    inp = "M1 (Apr-2026): extend to Mar-2031, rent 1,10,000, IBR 11%; M2 (Apr-2027): quarterly in arrears, 1,20,000 p.m., IBR 12%"
+    record(34, "Multiple modifications", "M1 remeasured liability", inp, l1, ev_of(res, "M1").amounts["liability_after"])
+    record(34, "Multiple modifications", "Liability before M2 (roll-forward at 11%)", inp, l_b2,
+           ev_of(res, "M2").amounts["liability_before"])
+    record(34, "Multiple modifications", "M2 liability = 16 quarterly arrears payments at 12%", inp, l2,
+           ev_of(res, "M2").amounts["liability_after"])
+    eff = {id(p) for p in res.effective_payments}
+    record(34, "Multiple modifications", "Every accounted payment traceable in the payment schedule", inp,
+           len(res.effective_payments), sum(1 for p in res.payments if id(p) in eff))
+    record(34, "Multiple modifications", "Liability and ROU nil at new lease end", inp, 0,
+           res.months[-1].values["liab_close"] + res.months[-1].values["rou_close"])
+
+
+def s35_multiple_partial_terminations():
+    t1 = TerminationInput("P1", date(2026, 4, 1), False, partial_pct=Dec(40))
+    t2 = TerminationInput("P2", date(2027, 4, 1), False, partial_pct=Dec(25))
+    res = calculate_lease(lease(terminations=[t1, t2]))
+    L0 = res.summary["initial_liability"]
+    l_b1 = rollforward(L0, {k: Dec(100000) for k in range(60)}, 10, 12, "Advance")
+    l_a1 = pv([(k, 60000) for k in range(48)], 10)
+    rou_b1 = q2(L0) - q2(L0) / 60 * 12
+    rou_a1 = Dec("0.6") * rou_b1 + (l_a1 - Dec("0.6") * l_b1)
+    l_b2 = rollforward(l_a1, {k: Dec(60000) for k in range(48)}, 10, 12, "Advance")
+    rou_b2 = rou_a1 - rou_a1 / 48 * 12
+    inp = "40% surrendered Apr-2026, then 25% of the remainder Apr-2027"
+    record(35, "Multiple partial terminations", "Gain on 1st = 40% x (L - ROU)", inp,
+           Dec("0.4") * (l_b1 - rou_b1), ev_of(res, "P1").amounts["gain_loss"], Dec("0.10"))
+    record(35, "Multiple partial terminations", "Gain on 2nd = 25% x (L - ROU)", inp,
+           Dec("0.25") * (l_b2 - rou_b2), ev_of(res, "P2").amounts["gain_loss"], Dec("0.10"))
+    record(35, "Multiple partial terminations", "Rent after both = 1,00,000 x 60% x 75%", inp, 45000,
+           res.months[30].values["liab_payment"])
+    record(35, "Multiple partial terminations", "Liability after 2nd = PV of 36 x 45,000", inp,
+           pv([(k, 45000) for k in range(36)], 10), ev_of(res, "P2").amounts["liability_after"])
+
+
+def s36_partial_termination_scales_escalation():
+    esc = [EscalationRule(date(2026, 4, 1), "Absolute Amount", amount=Dec(10000), frequency_months=12)]
+    t = TerminationInput("P", date(2027, 4, 1), False, partial_pct=Dec(40))
+    res = calculate_lease(lease(escalations=esc, terminations=[t]))
+    inp = "+10,000 p.m. every April; 40% surrendered Apr-2027"
+    record(36, "Partial termination - fixed escalation scaled", "Apr-2027 rent = 60% x 1,20,000", inp, 72000,
+           res.months[24].values["liab_payment"])
+    record(36, "Partial termination - fixed escalation scaled", "Apr-2028 rent = 72,000 + 60% x 10,000", inp, 78000,
+           res.months[36].values["liab_payment"])
+
+
+def s37_full_termination_settlement():
+    n = Dec(300000)
+    sd = [DepositMovementInput("D", date(2025, 4, 1), "Original", n, annual_rate=Dec(10),
+                               expected_refund_date=date(2030, 4, 1))]
+    t = TerminationInput("T", date(2027, 4, 1), True, termination_payment=Dec(50000), deposit_refund=Dec(200000),
+                         deposit_forfeit=Dec(100000), settle_restoration=True, restoration_settlement=Dec(130000))
+    res = calculate_lease(lease(deposits=sd, terminations=[t], restoration=Dec(100000)))
+    a = ev_of(res, "T").amounts
+    L0 = res.summary["initial_liability"]
+    l_b = rollforward(L0, {k: Dec(100000) for k in range(60)}, 10, 24, "Advance")
+    fv0 = q2(n / (1 + I10) ** 60)
+    rou0 = q2(L0) + 100000 + (n - fv0)
+    rou_b = rou0 - rou0 / 60 * 24
+    p_b = Dec(100000) * (1 + I10) ** 24
+    carry = n / (1 + I10) ** 36
+    inp = ("Full termination Apr-2027: payment 50,000; deposit 3,00,000 -> 2,00,000 refunded + 1,00,000 forfeited; "
+           "restoration provision settled at 1,30,000")
+    record(37, "Full termination - one-entry settlement", "Restoration provision settled = 1,00,000 x (1+10%/12)^24",
+           inp, p_b, a["restoration_provision"])
+    record(37, "Full termination - one-entry settlement", "Deposit refunded - carrying (2/3)", inp, carry * 2 / 3,
+           a["deposit_refund_carrying"])
+    record(37, "Full termination - one-entry settlement", "Deposit forfeited - carrying (1/3)", inp, carry / 3,
+           a["deposit_forfeit_carrying"])
+    record(37, "Full termination - one-entry settlement", "Gain = L - ROU - payment + (provision - actual cost)", inp,
+           l_b - rou_b - 50000 + (p_b - 130000), a["gain_loss"], Dec("0.10"))
+    lines = build_month_journals(res, date(2027, 4, 1))
+    tl = [l for l in lines if l.journal_type == "LEASE_TERMINATION"]
+    record(37, "Full termination - one-entry settlement", "Termination voucher balances", inp,
+           sum((l.debit for l in tl), Dec(0)), sum((l.credit for l in tl), Dec(0)))
+    record(37, "Full termination - one-entry settlement", "No deposit or provision left after termination", inp, 0,
+           res.months[24].values["sd_close"] + res.months[24].values["prov_close"])
+
+
+def s38_approval_workflow():
+    from lease_app.db.database import Database
+    from lease_app.db.repository import ValidationError
+    from lease_app.sample_data import load_sample_data
+    from lease_app.services import LeaseService
+    db = Database(os.path.join(tempfile.mkdtemp(), "a.sqlite"))
+    svc = LeaseService(db)
+    load_sample_data(svc.repo)
+    inp = "MOD-L0001-01 (rent change, Pending approval); threshold set to 1,000"
+    pending = any(e.ref == "MOD-L0001-01" for e in svc.calculate("L0001").events)
+    record(38, "Approval workflow", "Pending modification not accounted (0 = not in accounts)", inp, 0, int(pending))
+    db.set_setting("approval_threshold", "1000", "test")
+    blocked = 0
+    try:
+        svc.approve("modifications", "MOD-L0001-01", "CFO", "")
+    except ValidationError:
+        blocked = 1
+    record(38, "Approval workflow", "Approval above threshold without reference blocked (1 = blocked)", inp, 1, blocked)
+    svc.approve("modifications", "MOD-L0001-01", "CFO", "CFO/2027/09/01", "ok")
+    svc.invalidate()
+    record(38, "Approval workflow", "Accounted after approval (1 = in accounts)", inp, 1,
+           int(any(e.ref == "MOD-L0001-01" for e in svc.calculate("L0001").events)))
+    rec = svc.repo.get("modifications", "MOD-L0001-01")
+    locked = 0
+    try:
+        svc.repo.save("modifications", dict(rec, revised_monthly_rent="1"), "edit", original_key="MOD-L0001-01")
+    except ValidationError:
+        locked = 1
+    record(38, "Approval workflow", "Approved record locked against edits (1 = locked)", inp, 1, locked)
+    svc.withdraw("modifications", "MOD-L0001-01", "renegotiation reopened")
+    svc.invalidate()
+    record(38, "Approval workflow", "Withdrawn approval removed from accounts (0 = not in accounts)", inp, 0,
+           int(any(e.ref == "MOD-L0001-01" for e in svc.calculate("L0001").events)))
+    imp = svc.repo.get("modifications", "MOD-L0001-01")
+    record(38, "Approval workflow", "Approver recorded then cleared on withdrawal (0 = cleared)", inp, 0,
+           int(bool(imp["approved_by"])))
+    db.close()
+
+
 def s20_24_portfolio():
     from lease_app.db.database import Database
     from lease_app.db.repository import ValidationError
@@ -389,8 +656,8 @@ def s20_24_portfolio():
     lines = svc.generate_month(apr)
     dr = sum((l.debit for l in lines), Dec(0))
     cr = sum((l.credit for l in lines), Dec(0))
-    inp = "8 sample leases (L0001-L0008), April 2027"
-    record(20, "Multiple leases", "Number of leases calculated", inp, 8, len(res))
+    inp = "11 sample leases (L0001-L0011), April 2027"
+    record(20, "Multiple leases", "Number of leases calculated", inp, 11, len(res))
     exp_int = sum((r.month(apr).values["liab_interest"] for r in res.values()), Dec(0))
     act_int = sum((l.debit for l in lines if l.journal_type == "LIABILITY_INTEREST"), Dec(0))
     record(20, "Multiple leases", "Interest journals = sum of lease schedules", inp, exp_int, act_int)
@@ -424,7 +691,11 @@ def s20_24_portfolio():
 
 ALL = [s01_no_escalation, s02_percentage, s03_absolute, s04_multiple, s05_rent_free, s06_advance, s07_arrears,
        s08_quarterly, s09_mid_month, s10_modification_rent, s11_extension, s12_reduction, s13_full_termination,
-       s14_partial_termination, s15_19_deposits, s25_deposit_discount_in_rou, s20_24_portfolio]
+       s14_partial_termination, s15_19_deposits, s25_deposit_discount_in_rou, s26_mid_lease_rent_free,
+       s27_mid_month_rent_free, s28_mid_month_escalation, s29_30_interest_bearing_deposits, s31_forfeiture,
+       s32_33_remeasure_deposit_and_restoration, s34_multiple_modifications, s35_multiple_partial_terminations,
+       s36_partial_termination_scales_escalation, s37_full_termination_settlement, s38_approval_workflow,
+       s20_24_portfolio]
 
 
 def run_all():

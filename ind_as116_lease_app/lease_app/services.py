@@ -12,7 +12,7 @@ from .engine.decimal_utils import D, ZERO
 from .engine.journals import JournalLine, build_month_journals, check_balanced
 from .engine.lease_engine import LeaseResult, calculate_lease
 from .engine.models import (FREQUENCY_MONTHS, DepositMovementInput, EscalationRule, LeaseInput,
-                            ModificationInput, TerminationInput)
+                            ModificationInput, RentFreePeriod, TerminationInput)
 from .registers import parse_date
 
 
@@ -32,16 +32,20 @@ class LeaseService:
         s = self.db.settings()
         return TimeBasis(s.get("time_basis", "monthly"), s.get("rate_basis", "nominal"))
 
-    def build_input(self, lease: dict) -> LeaseInput:
+    def build_input(self, lease: dict, include: tuple | None = None) -> LeaseInput:
+        """include = (register, key): treat that record as approved (impact preview before approval)."""
         lid = lease["lease_id"]
         settings = self.db.settings()
         esc = [EscalationRule(parse_date(r["effective_date"]), r["escalation_type"], D(r["escalation_pct"]),
                               D(r["escalation_amount"]), int(r["frequency_months"] or 0), r["remarks"] or "",
                               r["agreement_ref"] or "", r["id"])
                for r in self.repo.list_rows("escalations", lid)]
+        def approved(reg, r, key):
+            return r["approval_status"] == "Approved" or (include is not None and include == (reg, r[key]))
+
         mods = []
         for r in self.repo.list_rows("modifications", lid):
-            if r["approval_status"] != "Approved":
+            if not approved("modifications", r, "mod_ref"):
                 continue
             rev_esc = []
             if r.get("revised_escalation_type"):
@@ -58,15 +62,21 @@ class LeaseService:
                 (r["keep_existing_escalations"] or "Yes") == "Yes", rev_esc, r["separate_lease"] == "Yes"))
         terms = [TerminationInput(r["term_ref"], parse_date(r["effective_date"]), r["termination_type"] == "Full",
                                   D(r["partial_pct"]), D(r["termination_payment"]),
-                                  _opt_dec(r["revised_monthly_rent"]))
-                 for r in self.repo.list_rows("terminations", lid) if r["approval_status"] == "Approved"]
+                                  _opt_dec(r["revised_monthly_rent"]), None,
+                                  D(r.get("deposit_refund_on_termination")),
+                                  D(r.get("deposit_forfeited_on_termination")),
+                                  r.get("settle_restoration") == "Yes", D(r.get("restoration_settlement_amount")))
+                 for r in self.repo.list_rows("terminations", lid) if approved("terminations", r, "term_ref")]
         default_rate = settings.get("default_deposit_rate") or None
         deps = [DepositMovementInput(r["deposit_ref"], parse_date(r["movement_date"]), r["movement_type"],
                                      D(r["amount"]), r["refundable"] == "Refundable",
                                      r["interest_type"] == "Interest-free",
                                      _opt_dec(r["discount_rate"]) if r["discount_rate"] else _opt_dec(default_rate),
-                                     parse_date(r["expected_refund_date"]))
+                                     parse_date(r["expected_refund_date"]), D(r.get("contract_interest_rate")))
                 for r in self.repo.list_rows("deposits", lid) if r["approval_status"] == "Approved"]
+        rent_free = [RentFreePeriod(parse_date(r["start_date"]), parse_date(r["end_date"]),
+                                    D(r["waiver_pct"] or 100), r["rent_free_ref"])
+                     for r in self.repo.list_rows("rent_free", lid)]
         if not deps and D(lease.get("security_deposit")) > 0:
             deps.append(DepositMovementInput(f"{lid}-SD", parse_date(lease["commencement_date"]), "Original",
                                              D(lease["security_deposit"]), True, True, _opt_dec(default_rate), None))
@@ -77,7 +87,8 @@ class LeaseService:
             esc, D(lease["prepaid_lease_rentals"]), D(lease["initial_direct_costs"]), D(lease["lease_incentives"]),
             D(lease["restoration_provision"]), D(lease["other_initial_adjustments"]), D(lease["gst_rate"]),
             D(lease["non_lease_monthly"]), mods, terms, deps, lease["agreement_no"] or "", lease["entity"] or "",
-            lease["location"] or "", lease["landlord_name"] or "")
+            lease["location"] or "", lease["landlord_name"] or "", rent_free,
+            _opt_dec(lease.get("restoration_discount_rate")))
 
     # ------------------------------------------------------------------ calculations
     def calculate_all(self) -> dict[str, LeaseResult]:
@@ -95,6 +106,83 @@ class LeaseService:
 
     def invalidate(self):
         self._cache = None
+
+    # ------------------------------------------------------------------ approval workflow
+    def preview(self, reg: str, key: str):
+        """Calculate the lease as if this modification / termination were approved; return its event."""
+        rec = self.repo.get(reg, key)
+        lease = self.repo.get("lease_master", rec["lease_id"])
+        res = calculate_lease(self.build_input(lease, include=(reg, key)), self.basis())
+        ev = next((e for e in res.events if e.ref == key and e.kind in
+                   ("MODIFICATION", "PARTIAL_TERMINATION", "TERMINATION")), None)
+        return ev, res
+
+    @staticmethod
+    def impact_of(ev) -> Decimal:
+        if ev is None:
+            return ZERO
+        a = ev.amounts
+        if ev.kind == "TERMINATION":
+            return abs(a["liability"])
+        return abs(a.get("liability_change", ZERO))
+
+    def _set_approval(self, reg: str, key: str, status: str, reason: str, **extra):
+        rec = self.repo.get(reg, key)
+        old = {k: rec.get(k) for k in ("approval_status", "approved_by", "approved_on", "approval_reference",
+                                       "approval_remarks", "impact_amount")}
+        new = dict(old, approval_status=status, **extra)
+        from .registers import REGISTERS
+        r = REGISTERS[reg]
+        self.db.execute(f'UPDATE {r.table} SET approval_status=?, approved_by=?, approved_on=?, approval_reference=?, '
+                        f'approval_remarks=?, impact_amount=?, updated_at=?, updated_by=? WHERE "{r.key}"=?',
+                        (new["approval_status"], new["approved_by"], new["approved_on"], new["approval_reference"],
+                         new["approval_remarks"], new["impact_amount"], datetime.now().isoformat(timespec="seconds"),
+                         self.db.user, key))
+        self.db.audit(r.table, key, status.upper().replace(" ", "_"), old, new, reason)
+
+    def approve(self, reg: str, key: str, approver: str, reference: str = "", remarks: str = ""):
+        rec = self.repo.get(reg, key)
+        if rec["approval_status"] == "Approved":
+            raise ValidationError([f"{key} is already approved"])
+        ev, res = self.preview(reg, key)
+        if ev is None:
+            raise ValidationError([f"{key} produces no accounting entry - check the effective date is within the "
+                                   "lease term and the lease is active on that date.\n" + "\n".join(res.warnings)])
+        impact = self.impact_of(ev)
+        threshold = D(self.db.settings().get("approval_threshold") or 0)
+        if threshold and impact > threshold and not (reference or rec.get("approval_reference")):
+            raise ValidationError([f"The impact on the lease liability ({impact:,.2f}) exceeds the approval "
+                                   f"threshold ({threshold:,.2f}). An approval reference (e.g. CFO / Board "
+                                   "approval) is mandatory."])
+        if not approver.strip():
+            raise ValidationError(["Approver name is required"])
+        self._set_approval(reg, key, "Approved", remarks or "Approved", approved_by=approver.strip(),
+                           approved_on=date.today().isoformat(),
+                           approval_reference=reference or rec.get("approval_reference"),
+                           approval_remarks=remarks, impact_amount=str(impact))
+        return ev
+
+    def reject(self, reg: str, key: str, approver: str, remarks: str):
+        if not remarks.strip():
+            raise ValidationError(["A reason is required to reject"])
+        rec = self.repo.get(reg, key)
+        if rec["approval_status"] == "Approved":
+            raise ValidationError([f"{key} is approved - withdraw the approval first"])
+        self._set_approval(reg, key, "Rejected", remarks, approved_by=approver, approved_on=date.today().isoformat(),
+                           approval_remarks=remarks)
+
+    def withdraw(self, reg: str, key: str, reason: str):
+        if not reason.strip():
+            raise ValidationError(["A reason is required to withdraw an approval"])
+        rec = self.repo.get(reg, key)
+        eff = parse_date(rec["effective_date"])
+        locked = self.db.query("SELECT month, status FROM journal_batches WHERE month>=? AND status IN "
+                               "('Approved','Posted') ORDER BY month LIMIT 1", (ym(eff),))
+        if locked or self.month_closed(eff):
+            raise ValidationError([f"Journals from {ym(eff)} onwards are already approved / posted "
+                                   f"({locked[0]['month'] if locked else ym(eff)}). The approval cannot be withdrawn."])
+        self._set_approval(reg, key, "Pending approval", reason, approved_by=None, approved_on=None,
+                           impact_amount=None)
 
     # ------------------------------------------------------------------ journals
     def batch(self, month: date):

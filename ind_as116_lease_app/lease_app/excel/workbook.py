@@ -146,11 +146,13 @@ def write_all_templates(folder, repo: Repository):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     out = []
-    ex = {"lease_master": [{**sd.COMMON, **r} for r in sd.LEASES[:3]], "escalations": sd.ESCALATIONS[:4],
+    ex = {"lease_master": [{**sd.COMMON, **r} for r in sd.LEASES[:3]], "escalations": [e for e in sd.ESCALATIONS if e["lease_id"] in ("L0001", "L0002", "L0003")],
           "modifications": sd.MODIFICATIONS, "terminations": sd.TERMINATIONS,
           "deposits": [dict(r, refundable="Refundable", interest_type="Interest-free", approval_status="Approved")
-                       for r in sd.DEPOSITS[:5]]}
+                       for r in sd.DEPOSITS if r["lease_id"] in ("L0001", "L0002", "L0003", "L0004")]}
+    ex["rent_free"] = sd.RENT_FREE
     names = {"lease_master": "01_Lease_Master", "escalations": "02_Rent_Escalation_Register",
+             "rent_free": "02b_Rent_Free_Periods",
              "payment_actuals": "03_Lease_Payment_Schedule_Actuals", "modifications": "04_Modification_Register",
              "terminations": "05_Termination_Register", "deposits": "06_07_Security_Deposit_Movement_Register"}
     for reg_name, fname in names.items():
@@ -367,7 +369,30 @@ ROU_COLS = [("rou_open", "Opening ROU (net)"), ("rou_addition", "Additions"),
             ("rou_accdep_close", "Closing accumulated depreciation")]
 SD_COLS = [("sd_open", "Opening carrying amount"), ("sd_addition", "Additions at fair value"),
            ("sd_unwinding", "Unwinding (interest income)"), ("sd_refund", "Refunds (carrying)"),
-           ("sd_close", "Closing carrying amount"), ("sd_nominal_close", "Nominal balance refundable")]
+           ("sd_forfeit", "Forfeited (carrying)"), ("sd_remeasurement", "Remeasurement - revised refund date"),
+           ("sd_close", "Closing carrying amount"), ("sd_nominal_close", "Nominal balance refundable"),
+           ("sd_contract_interest", "Contractual interest accrued")]
+PROV_COLS = [("prov_open", "Opening restoration provision"), ("prov_initial", "Initial recognition"),
+             ("prov_unwinding", "Unwinding (finance cost)"), ("prov_remeasurement", "Remeasurement - revised lease end"),
+             ("prov_settlement", "Settled on termination"), ("prov_close", "Closing restoration provision")]
+
+
+def version_comparison(res: LeaseResult):
+    """Payments by month under each set of terms (original and every modified version) side by side."""
+    labels = [v.label for v in res.versions]
+    eff = {id(p) for p in res.effective_payments}
+    by_month = {}
+    for p in res.payments:
+        m = date(p.due_date.year, p.due_date.month, 1)
+        row = by_month.setdefault(m, {"month": m.strftime("%b-%Y"), "_sort_month": m.isoformat()})
+        row[p.version_label] = row.get(p.version_label, ZERO) + p.eligible_payment
+        if id(p) in eff:
+            row["Accounted"] = row.get("Accounted", ZERO) + p.eligible_payment
+    rows = [by_month[m] for m in sorted(by_month)]
+    total = {"month": "Total", "_bold": True}
+    for c in labels + ["Accounted"]:
+        total[c] = sum((r.get(c, ZERO) for r in rows), ZERO)
+    return labels + ["Accounted"], rows + [total]
 
 
 def export_lease_workbook(res: LeaseResult, path, basis_text=""):
@@ -459,8 +484,20 @@ def export_lease_workbook(res: LeaseResult, path, basis_text=""):
         c.number_format = NUM
     _autosize(pv, max_w=24)
 
+    vc = wb.create_sheet("Version comparison")
+    cols, rows = version_comparison(res)
+    _header(vc, 1, ["Month"] + cols)
+    _write_rows(vc, 2, [[r["month"]] + [r.get(c) for c in cols] for r in rows], ["text"] + ["decimal"] * len(cols))
+    vinfo = vc.max_row + 2
+    vc.cell(row=vinfo, column=1, value="Version terms").font = BOLD
+    for i, v in enumerate(res.versions, vinfo + 1):
+        vc.cell(row=i, column=1, value=f"{v.label}: from {v.anchor:%d-%m-%Y} to {v.end_date:%d-%m-%Y}, base rent "
+                                        f"{v.base_rent}, every {v.frequency_months} month(s) in {v.timing.lower()}, "
+                                        f"IBR {v.annual_rate}%")
+    _autosize(vc, max_w=22)
+
     for title, cols in (("Lease liability schedule", LIAB_COLS), ("ROU asset schedule", ROU_COLS),
-                        ("Security deposit schedule", SD_COLS)):
+                        ("Security deposit schedule", SD_COLS), ("Restoration provision", PROV_COLS)):
         sh = wb.create_sheet(title)
         _header(sh, 1, ["Month", "Financial year"] + [h for _, h in cols])
         from ..engine.dates import financial_year
@@ -541,5 +578,53 @@ def export_consolidated_schedules(results: dict, path):
             rows.append([lid, row.month.strftime("%b-%Y")] + [row.values[k] for k in keys])
     _write_rows(lw, 2, rows, ["text", "text"] + ["decimal"] * len(keys))
     _autosize(lw, max_w=20)
+    wb.save(path)
+    return path
+
+
+def export_deposit_report(results: dict, path):
+    """Transaction-wise security deposit calculations for all leases."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Deposit tranches"
+    _header(ws, 1, ["Lease ID", "Tranche", "Deposit date", "Amount", "Market rate % p.a.", "Interest paid % p.a.",
+                    "Discounted?", "Fair value on deposit date", "Discount added to ROU",
+                    "Expected refund (original)", "Expected refund (current)", "Outstanding nominal"])
+    rows = []
+    for lid, res in results.items():
+        for t in res.deposit_tranches:
+            rows.append([lid, t["ref"], t["date"], t["nominal"], t["market_rate"], t["contract_rate"],
+                         "Yes" if t["discounted"] else "No", t["fair_value"], t["discount_to_rou"],
+                         t["initial_refund_date"], t["current_refund_date"], t["outstanding"]])
+    _write_rows(ws, 2, rows, ["text", "text", "date", "decimal", "decimal", "decimal", "text", "decimal", "decimal",
+                              "date", "date", "decimal"])
+    _autosize(ws)
+    tx = wb.create_sheet("Transactions")
+    _header(tx, 1, ["Lease ID", "Date", "Event", "Reference", "Description", "Amounts"])
+    for lid, res in results.items():
+        for e in res.events:
+            if e.kind.startswith("SD_") or (e.kind in ("MODIFICATION", "TERMINATION", "PARTIAL_TERMINATION") and
+                                            any(k.startswith(("sd_", "deposit_")) and e.amounts.get(k)
+                                                for k in e.amounts)):
+                tx.append([lid, e.event_date, e.kind, e.ref, e.description,
+                           "; ".join(f"{k}={v}" for k, v in e.amounts.items() if k != "pv_exact")])
+                tx.cell(row=tx.max_row, column=2).number_format = DATE_FMT
+    _autosize(tx, max_w=100)
+    mo = wb.create_sheet("Monthly by tranche")
+    _header(mo, 1, ["Lease ID", "Tranche", "Month", "Carrying amount (month end)", "Nominal outstanding"])
+    rows = []
+    for lid, res in results.items():
+        for ref, months in res.deposit_monthly.items():
+            for m in sorted(months):
+                c, n = months[m]
+                rows.append([lid, ref, m.strftime("%b-%Y"), c, n])
+    _write_rows(mo, 2, rows, ["text", "text", "text", "decimal", "decimal"])
+    _autosize(mo)
+    ls = wb.create_sheet("Lease-wise monthly")
+    _header(ls, 1, ["Lease ID", "Month"] + [h for _, h in SD_COLS])
+    rows = [[lid, r.month.strftime("%b-%Y")] + [r.values[k] for k, _ in SD_COLS]
+            for lid, res in results.items() for r in res.months if res.lease.deposits]
+    _write_rows(ls, 2, rows, ["text", "text"] + ["decimal"] * len(SD_COLS))
+    _autosize(ls, max_w=22)
     wb.save(path)
     return path

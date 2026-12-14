@@ -13,6 +13,21 @@ YES_NO = ["Yes", "No"]
 FREQUENCIES = ["Monthly", "Quarterly", "Half-yearly", "Annual"]
 TIMINGS = ["Advance", "Arrears"]
 APPROVAL = ["Draft", "Approved", "Rejected"]
+WORKFLOW = ["Draft", "Pending approval", "Approved", "Rejected"]
+
+
+def approval_fields():
+    """Recorded by the Approve / Reject buttons - not editable in the form."""
+    return [
+        Field("approval_status", "Approval status", "choice", False, WORKFLOW, "Draft", readonly=True,
+              help="Changed only with the Approve / Reject / Withdraw buttons"),
+        Field("approval_reference", "Approval reference",
+              help="Board / CFO approval reference - mandatory when the impact exceeds the approval threshold"),
+        Field("approved_by", "Approved / rejected by", readonly=True),
+        Field("approved_on", "Approved / rejected on", readonly=True),
+        Field("approval_remarks", "Approval remarks", "longtext"),
+        Field("impact_amount", "Accounting impact (liability change)", "decimal", readonly=True),
+    ]
 
 
 @dataclass
@@ -75,6 +90,8 @@ LEASE_MASTER = Register("lease_master", "leases", "Lease Master", "lease_id", [
     Field("initial_direct_costs", "Initial direct costs", "decimal", default=0),
     Field("lease_incentives", "Lease incentives received", "decimal", default=0),
     Field("restoration_provision", "Restoration / dismantling obligation (PV)", "decimal", default=0),
+    Field("restoration_discount_rate", "Restoration provision discount rate % p.a.", "decimal",
+          help="Blank = lease IBR. Used to unwind the provision monthly (Ind AS 37)"),
     Field("other_initial_adjustments", "Other eligible initial adjustments", "decimal", default=0),
     Field("gst_rate", "GST rate % (if tracked)", "decimal", default=0),
     Field("non_lease_monthly", "Non-lease component per month", "decimal", default=0),
@@ -126,10 +143,10 @@ MODIFICATIONS = Register("modifications", "modifications", "Lease Modification R
     Field("revised_first_escalation_date", "First revised escalation date", "date"),
     Field("separate_lease", "Separate lease (Ind AS 116.44)?", "choice", True, YES_NO, "No"),
     Field("accounting_assessment", "Accounting assessment", "longtext"),
-    Field("approval_status", "Approval status", "choice", True, APPROVAL, "Draft"),
-], list_columns=["mod_ref", "lease_id", "effective_date", "modification_type", "revised_monthly_rent",
-                 "revised_end_date", "revised_discount_rate", "area_reduction_pct", "separate_lease",
-                 "approval_status"])
+] + approval_fields(), list_columns=["mod_ref", "lease_id", "effective_date", "modification_type",
+                                     "revised_monthly_rent", "revised_end_date", "revised_discount_rate",
+                                     "area_reduction_pct", "separate_lease", "approval_status", "approved_by",
+                                     "impact_amount"])
 
 TERMINATIONS = Register("terminations", "terminations", "Lease Termination Register", "term_ref", [
     Field("term_ref", "Termination reference", required=True),
@@ -142,16 +159,23 @@ TERMINATIONS = Register("terminations", "terminations", "Lease Termination Regis
           help="Blank = current rent x (1 - partial %)"),
     Field("termination_reason", "Termination reason", "longtext"),
     Field("termination_payment", "Termination payment / penalty", "decimal", default=0),
-    Field("settlement_amount", "Settlement amount (information)", "decimal", default=0),
-    Field("approval_reference", "Approval reference"),
-    Field("approval_status", "Approval status", "choice", True, APPROVAL, "Draft"),
-], list_columns=["term_ref", "lease_id", "effective_date", "termination_type", "partial_pct",
-                 "termination_payment", "approval_reference", "approval_status"])
+    Field("deposit_refund_on_termination", "Security deposit refunded on termination (full)", "decimal", default=0,
+          help="Cash refunded by the landlord - booked in the termination entry"),
+    Field("deposit_forfeited_on_termination", "Security deposit forfeited / adjusted (full)", "decimal",
+          default=0, help="Deposit retained by the landlord against dues - expensed in the termination entry"),
+    Field("settle_restoration", "Settle restoration provision in this entry?", "choice", False, YES_NO, "No"),
+    Field("restoration_settlement_amount", "Actual restoration cost", "decimal", default=0,
+          help="Difference from the provision goes to gain / loss on termination"),
+    Field("settlement_amount", "Other settlement amount (information)", "decimal", default=0),
+] + approval_fields(), list_columns=["term_ref", "lease_id", "effective_date", "termination_type", "partial_pct",
+                                     "termination_payment", "deposit_refund_on_termination",
+                                     "settle_restoration", "approval_status", "approved_by", "impact_amount"])
 
 DEPOSITS = Register("deposits", "deposit_movements", "Security Deposit Movement Register", "deposit_ref", [
     Field("deposit_ref", "Deposit reference", required=True),
     Field("lease_id", "Lease ID", "lease", True),
-    Field("movement_type", "Movement type", "choice", True, ["Original", "Addition", "Refund"], "Original"),
+    Field("movement_type", "Movement type", "choice", True, ["Original", "Addition", "Refund", "Forfeiture"],
+          "Original", help="Forfeiture = deposit retained / adjusted by the landlord (expensed)"),
     Field("movement_date", "Deposit / refund date", "date", True),
     Field("amount", "Amount", "decimal", True),
     Field("refundable", "Refundable / Non-refundable", "choice", True, ["Refundable", "Non-refundable"],
@@ -160,6 +184,8 @@ DEPOSITS = Register("deposits", "deposit_movements", "Security Deposit Movement 
           ["Interest-free", "Interest-bearing"], "Interest-free"),
     Field("discount_rate", "Discount rate % p.a. (market rate)", "decimal",
           help="Blank = Settings default deposit rate, else lease IBR"),
+    Field("contract_interest_rate", "Interest paid by landlord % p.a.", "decimal",
+          help="Interest-bearing deposits only. Below the market rate -> the shortfall is discounted"),
     Field("expected_refund_date", "Expected refund date", "date", help="Blank = lease end date"),
     Field("accounting_treatment", "Accounting treatment", "longtext",
           default="Amortised cost (Ind AS 109); discount treated as prepaid lease payment in ROU"),
@@ -168,6 +194,18 @@ DEPOSITS = Register("deposits", "deposit_movements", "Security Deposit Movement 
     Field("remarks", "Remarks"),
 ], list_columns=["deposit_ref", "lease_id", "movement_type", "movement_date", "amount", "refundable",
                  "interest_type", "discount_rate", "expected_refund_date", "approval_status"])
+
+RENT_FREE = Register("rent_free", "rent_free_periods", "Rent-Free Periods", "rent_free_ref", [
+    Field("rent_free_ref", "Rent-free reference", readonly=True, help="Auto-generated if blank"),
+    Field("lease_id", "Lease ID", "lease", True),
+    Field("start_date", "Rent-free from", "date", True),
+    Field("end_date", "Rent-free to (inclusive)", "date", True),
+    Field("waiver_pct", "Rent waived %", "decimal", True, default=100,
+          help="100 = fully rent-free; 50 = half rent. Mid-month dates are pro-rated by days"),
+    Field("remarks", "Remarks"),
+    Field("agreement_ref", "Agreement reference / clause"),
+], key_prefix="RF", list_columns=["rent_free_ref", "lease_id", "start_date", "end_date", "waiver_pct", "remarks",
+                                  "agreement_ref"])
 
 PAYMENT_ACTUALS = Register("payment_actuals", "payment_actuals", "Lease Payment Actuals", "payment_ref", [
     Field("payment_ref", "Payment reference", required=True),
@@ -187,7 +225,7 @@ GL_BALANCES = Register("gl_balances", "gl_balances", "GL Balance Upload", "gl_re
     Field("gl_balance", "GL closing balance (Dr + / Cr -)", "decimal", True),
 ], child_of_lease=False)
 
-REGISTERS = {r.name: r for r in [LEASE_MASTER, ESCALATIONS, MODIFICATIONS, TERMINATIONS, DEPOSITS,
+REGISTERS = {r.name: r for r in [LEASE_MASTER, ESCALATIONS, RENT_FREE, MODIFICATIONS, TERMINATIONS, DEPOSITS,
                                  PAYMENT_ACTUALS, GL_BALANCES]}
 
 

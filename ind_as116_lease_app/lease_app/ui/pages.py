@@ -167,7 +167,7 @@ class RegisterPage(Page):
         self.lease_filter.currentIndexChanged.connect(self.refresh)
         bar = [button("Add", self.add, True), button("Edit", self.edit), button("Delete", self.delete),
                button("Import Excel", self.import_excel), button("Download template", self.template),
-               button("Export to Excel", self.export)]
+               button("Export to Excel", self.export)] + self.extra_buttons()
         if self.reg.child_of_lease:
             bar = ["Lease", self.lease_filter] + bar
         self.root.addWidget(hbox(*bar))
@@ -177,8 +177,12 @@ class RegisterPage(Page):
         split.addWidget(self.detail)
         split.setSizes([480, 260])
         self.root.addWidget(split, 1)
+        self.split = split
         self.table.view.doubleClicked.connect(lambda _: self.edit())
         self.table.view.selectionModel().selectionChanged.connect(lambda *_: self.show_detail())
+
+    def extra_buttons(self):
+        return []
 
     def refresh(self):
         if self.reg.child_of_lease:
@@ -251,10 +255,10 @@ class RegisterPage(Page):
         path = save_file_dialog(self, "Save template", f"{self.reg.title.replace(' ', '_')}_Template.xlsx")
         if path:
             from .. import sample_data as sd
-            ex = {"lease_master": [{**sd.COMMON, **r} for r in sd.LEASES[:3]], "escalations": sd.ESCALATIONS[:4],
+            ex = {"lease_master": [{**sd.COMMON, **r} for r in sd.LEASES[:3]], "escalations": [e for e in sd.ESCALATIONS if e["lease_id"] in ("L0001", "L0002", "L0003")],
                   "modifications": sd.MODIFICATIONS, "terminations": sd.TERMINATIONS,
                   "deposits": [dict(r, refundable="Refundable", interest_type="Interest-free",
-                                    approval_status="Approved") for r in sd.DEPOSITS[:5]]}.get(self.reg.name)
+                                    approval_status="Approved") for r in sd.DEPOSITS if r["lease_id"] in ("L0001", "L0002", "L0003", "L0004")]}.get(self.reg.name)
             xl.write_template(self.reg, path, ex)
             info(self, "Template saved", path)
 
@@ -319,45 +323,222 @@ class EscalationPage(RegisterPage):
                             "Next escalation", "Agreement ref"], rows))
 
 
+LABELS = {"rou": "ROU", "accdep": "accumulated depreciation", "sd": "security deposit", "pct": "%",
+          "prov": "restoration provision", "pnl": "P&L", "adj": "adjustment -", "idc": "IDC"}
+SPECIAL = {"gain_loss": "Gain / (loss)"}
+
+
+def _label(k):
+    if k in SPECIAL:
+        return SPECIAL[k]
+    words = [LABELS.get(w, w) for w in k.split("_")]
+    t = " ".join(words)
+    return t[:1].upper() + t[1:]
+
+
+def _amounts_html(ev, title_prefix=""):
+    rows = [[_label(k), v] for k, v in ev.amounts.items() if k not in ("pv_exact",)]
+    return (f"<h3>{title_prefix}{ev.description} ({ev.ref}) on {ev.event_date:%d-%m-%Y}</h3>" +
+            html_table(["Item", "Value"], rows))
+
+
 def _event_html(res, ref):
     ev = next((e for e in res.events if e.ref == ref), None)
     if ev is None:
         return "<i>Not yet accounted - only <b>Approved</b> records within the lease term are calculated.</i>"
-    rows = [[k.replace("_", " ").capitalize().replace("Rou ", "ROU ").replace(" rou", " ROU")
-             .replace("accdep", "accumulated depreciation").replace(" pct", " %"), v]
-            for k, v in ev.amounts.items() if k not in ("pv_exact",)]
-    return f"<h3>{ev.description} ({ev.ref}) on {ev.event_date:%d-%m-%Y}</h3>" + html_table(["Item", "Value"], rows)
+    return _amounts_html(ev)
 
 
-class ModificationPage(RegisterPage):
+class WorkflowPage(RegisterPage):
+    """Modifications and terminations: Draft / Pending approval -> Approve or Reject; approvals lock the record."""
+
+    def extra_buttons(self):
+        return [button("Approve", self.approve, tip="Check the accounting impact and approve"),
+                button("Reject", self.reject), button("Withdraw approval", self.withdraw)]
+
+    def _selected_key(self):
+        row = self.table.selected_row()
+        if not row:
+            info(self, self.reg.title, "Select a record first.")
+            return None
+        return row[self.reg.key]
+
+    def approve(self):
+        key = self._selected_key()
+        if not key:
+            return
+        try:
+            ev, _ = self.svc.preview(self.reg.name, key)
+        except Exception as exc:
+            return error(self, "Approve", str(exc))
+        if ev is None:
+            return error(self, "Approve", "This record produces no accounting entry - check the effective date.")
+        impact = self.svc.impact_of(ev)
+        threshold = D(self.svc.db.settings().get("approval_threshold") or 0)
+        gl = ev.amounts.get("gain_loss", ZERO)
+        msg = (f"Approve {key}?\n\nImpact on lease liability: {fmt_inr(impact)}\nGain / (loss): {fmt_inr(gl)}\n"
+               f"Approval threshold: {fmt_inr(threshold)}")
+        if threshold and impact > threshold:
+            msg += "\n\nAbove the threshold - an approval reference (CFO / Board) is mandatory."
+        if not confirm(self, "Approve", msg):
+            return
+        approver, ok = QInputDialog.getText(self, "Approve", "Approver name:", text=self.svc.db.user)
+        if not ok:
+            return
+        ref, ok = QInputDialog.getText(self, "Approve", "Approval reference (CFO / Board approval no.):")
+        if not ok:
+            return
+        remarks, _ = QInputDialog.getText(self, "Approve", "Remarks (optional):")
+        try:
+            self.svc.approve(self.reg.name, key, approver, ref, remarks)
+        except ValidationError as e:
+            return error(self, "Approve", "\n".join(e.errors))
+        info(self, "Approved", f"{key} approved and included in the accounting.")
+        self.refresh()
+
+    def reject(self):
+        key = self._selected_key()
+        if not key:
+            return
+        reason, ok = QInputDialog.getText(self, "Reject", "Reason for rejection:")
+        if not ok:
+            return
+        try:
+            self.svc.reject(self.reg.name, key, self.svc.db.user, reason)
+        except ValidationError as e:
+            return error(self, "Reject", "\n".join(e.errors))
+        self.refresh()
+
+    def withdraw(self):
+        key = self._selected_key()
+        if not key:
+            return
+        reason, ok = QInputDialog.getText(self, "Withdraw approval",
+                                          "Reason for withdrawing the approval (audit trail):")
+        if not ok:
+            return
+        try:
+            self.svc.withdraw(self.reg.name, key, reason)
+        except ValidationError as e:
+            return error(self, "Withdraw approval", "\n".join(e.errors))
+        self.refresh()
+
+    def detail_html(self, row):
+        key = row[self.reg.key]
+        if row.get("approval_status") == "Approved":
+            res = self.svc.calculate(row["lease_id"])
+            ev = next((e for e in res.events if e.ref == key), None)
+            head = (f"<p><b>Approved</b> by {row.get('approved_by') or '-'} on {fmt_value(row.get('approved_on'), 'date')}"
+                    f" - ref {row.get('approval_reference') or '-'}</p>")
+            return head + (_amounts_html(ev) if ev else "<i>No accounting entry.</i>")
+        ev, res = self.svc.preview(self.reg.name, key)
+        warn = "".join(f"<p style='color:#C00000'>⚠ {w}</p>" for w in res.warnings)
+        if ev is None:
+            return f"<p><b>{row.get('approval_status')}</b> - no accounting entry would arise.</p>{warn}"
+        return (f"<p><b>{row.get('approval_status')}</b> - not yet in the accounts. Impact if approved:</p>" +
+                _amounts_html(ev, "Preview: ") + warn)
+
+
+class ModificationPage(WorkflowPage):
     def __init__(self, app):
         super().__init__(app, "modifications",
                          "Modifications not accounted for as a separate lease are remeasured at the revised discount "
-                         "rate (Ind AS 116.45). Decreases in scope (area / term) are partially derecognised with a "
-                         "gain or loss (46(a)); other changes adjust the ROU asset (46(b)). Only Approved records are "
-                         "accounted. The original calculation is retained as version 'Original'.")
-
-    def detail_html(self, row):
-        return _event_html(self.svc.calculate(row["lease_id"]), row["mod_ref"])
+                         "rate (Ind AS 116.45). Decreases in scope are partially derecognised with a gain or loss "
+                         "(46(a)); other changes adjust the ROU (46(b)). A change in lease end also re-estimates the "
+                         "refund date of deposits and the restoration provision (adjusted to ROU). New records start as "
+                         "Draft; select one and click Approve to include it in the accounts.")
 
 
-class TerminationPage(RegisterPage):
+class TerminationPage(WorkflowPage):
     def __init__(self, app):
         super().__init__(app, "terminations",
-                         "Full termination derecognises the ROU asset and lease liability; the difference less the "
-                         "termination payment is a gain / loss. Partial termination is a decrease in scope.")
+                         "Full termination derecognises the ROU and lease liability; the deposit refund / forfeiture and "
+                         "the restoration provision can be settled in the same entry. Partial termination is a decrease "
+                         "in scope: rent and fixed-amount escalations reduce by the surrendered %. Several partial "
+                         "terminations are allowed. Approve a record to include it in the accounts.")
+
+
+class RentFreePage(RegisterPage):
+    def __init__(self, app):
+        super().__init__(app, "rent_free",
+                         "Rent-free (or part rent-waiver) periods anywhere in the lease term, as agreed in the contract. "
+                         "They form part of the lease payments and are NOT lease modifications. Dates in the middle "
+                         "of a month are pro-rated by days.")
 
     def detail_html(self, row):
-        return _event_html(self.svc.calculate(row["lease_id"]), row["term_ref"])
+        res = self.svc.calculate(row["lease_id"])
+        a, b = parse_date(row["start_date"]), parse_date(row["end_date"])
+        rows = [[p.period_start, p.due_date, p.revised_rent, p.rent_free_days, p.eligible_payment]
+                for p in res.effective_payments if p.period_start <= b and p.period_end >= a]
+        return (f"<h3>Payments affected by {row['rent_free_ref']} ({a:%d-%m-%Y} to {b:%d-%m-%Y})</h3>" +
+                html_table(["Period start", "Due date", "Contract rent (p.m.)", "Rent-free days", "Payment"], rows))
 
 
 class DepositPage(RegisterPage):
     def __init__(self, app):
         super().__init__(app, "deposits",
-                         "Original deposits, additional deposits and refunds. Refundable interest-free deposits are "
-                         "measured at fair value (PV of refund) and unwound to the refund amount; the discount is a "
-                         "prepaid lease payment added to the ROU asset. Additional deposits are NOT treated as lease "
-                         "modifications.")
+                         "Original deposits, additional deposits, refunds and forfeitures. Interest-free (or below-market "
+                         "interest) refundable deposits are measured at fair value; the difference from the amount paid is "
+                         "added to the ROU of the same lease and depreciated over the lease term. Additional deposits are "
+                         "NOT lease modifications.")
+        # second tab: deposit master (summary per lease)
+        self.root.removeWidget(self.split)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.split, "Movement register")
+        master = QWidget()
+        lay = QVBoxLayout(master)
+        self.as_at = MonthPicker(date(2027, 4, 1))
+        lay.addWidget(hbox(self.as_at, button("Refresh", self.refresh_master, True),
+                           button("Export deposit calculation report (Excel)", self.export_report)))
+        self.master = SearchableTable([
+            ("lease_id", "Lease ID", ""), ("location", "Location", ""), ("original", "Original deposit", "money"),
+            ("additions", "Additional deposits", "money"), ("refunds", "Refunded", "money"),
+            ("forfeited", "Forfeited", "money"), ("nominal", "Nominal balance", "money"),
+            ("carrying", "Carrying amount (amortised cost)", "money"),
+            ("discount_rou", "Discount added to ROU", "money"), ("unwinding", "Unwinding to date", "money"),
+            ("refund_date", "Expected refund", "date")])
+        lay.addWidget(self.master)
+        self.tabs.addTab(master, "Security Deposit Master (summary)")
+        self.root.addWidget(self.tabs, 1)
+        self.as_at.month.currentIndexChanged.connect(self.refresh_master)
+        self.as_at.year.valueChanged.connect(self.refresh_master)
+
+    def refresh(self):
+        super().refresh()
+        self.refresh_master()
+
+    def refresh_master(self):
+        m = self.as_at.value()
+        rows = []
+        for lid, res in self.svc.calculate_all().items():
+            if not res.lease.deposits:
+                continue
+            upto = [dm for dm in res.lease.deposits if month_start(dm.movement_date) <= m]
+            tot = lambda kinds: sum((dm.amount for dm in upto if dm.kind in kinds), ZERO)
+            term = [e.amounts for e in res.events if e.kind == "TERMINATION" and month_start(e.event_date) <= m]
+            term_refund = sum((a.get("deposit_refund", ZERO) for a in term), ZERO)
+            term_forfeit = sum((a.get("deposit_forfeit", ZERO) for a in term), ZERO)
+            row = res.month(m) or (res.months[-1] if res.months and res.months[-1].month < m else None)
+            unw = sum((r.values["sd_unwinding"] for r in res.months if r.month <= m), ZERO)
+            disc = sum((t["discount_to_rou"] for t in res.deposit_tranches if month_start(t["date"]) <= m), ZERO)
+            open_tr = [t for t in res.deposit_tranches if t["outstanding"] > 0]
+            rows.append({"lease_id": lid, "location": res.lease.location, "original": tot(("Original",)),
+                         "additions": tot(("Addition",)), "refunds": tot(("Refund",)) + term_refund,
+                         "forfeited": tot(("Forfeiture",)) + term_forfeit,
+                         "nominal": row.values["sd_nominal_close"] if row else ZERO,
+                         "carrying": row.values["sd_close"] if row else ZERO, "discount_rou": disc, "unwinding": unw,
+                         "refund_date": min((t["current_refund_date"] for t in open_tr), default=None)})
+        if rows:
+            total = {k: sum((r[k] for r in rows), ZERO) for k in ("original", "additions", "refunds", "forfeited",
+                                                                   "nominal", "carrying", "discount_rou", "unwinding")}
+            rows.append(dict(total, lease_id="Total", location="", refund_date=None, _bold=True))
+        self.master.set_rows(rows)
+
+    def export_report(self):
+        path = save_file_dialog(self, "Deposit calculation report", "Security_Deposit_Calculation_Report.xlsx")
+        if path:
+            xl.export_deposit_report(self.svc.calculate_all(), path)
+            info(self, "Exported", path)
 
     def detail_html(self, row):
         res = self.svc.calculate(row["lease_id"])
@@ -365,18 +546,22 @@ class DepositPage(RegisterPage):
         bal, rows = ZERO, []
         for dm in sorted(res.lease.deposits, key=lambda x: x.movement_date):
             opening = bal
-            bal += -dm.amount if dm.kind == "Refund" else dm.amount
-            rows.append([dm.ref, dm.movement_date, dm.kind, opening, dm.amount if dm.kind != "Refund" else "",
-                         dm.amount if dm.kind == "Refund" else "", bal,
-                         "Interest-free" if dm.interest_free else "Interest-bearing",
+            out = dm.kind in ("Refund", "Forfeiture")
+            bal += -dm.amount if out else dm.amount
+            rows.append([dm.ref, dm.movement_date, dm.kind, opening, "" if out else dm.amount,
+                         dm.amount if out else "", bal,
+                         "Interest-free" if dm.interest_free else f"Interest-bearing {dm.contract_rate}%",
                          dm.expected_refund_date or res.versions[-1].end_date])
-        today = month_start(date.today())
-        r = res.month(today)
-        carrying = f"<p>Carrying amount (amortised cost) at {today:%b-%Y}: <b>{fmt_inr(r.values['sd_close'])}</b></p>" \
-            if r else ""
-        return (f"<h3>Security deposit summary - {row['lease_id']}</h3>" +
-                html_table(["Reference", "Date", "Type", "Existing balance", "Addition", "Refund", "Closing balance",
-                            "Interest", "Expected refund"], rows) + carrying + "<br>" + ev)
+        tr_rows = [[t["ref"], t["date"], t["nominal"], t["market_rate"], t["contract_rate"], t["fair_value"],
+                    t["discount_to_rou"], t["initial_refund_date"], t["current_refund_date"], t["outstanding"]]
+                   for t in res.deposit_tranches]
+        return (f"<h3>Security deposit movements - {row['lease_id']}</h3>" +
+                html_table(["Reference", "Date", "Type", "Existing balance", "Addition", "Refund / forfeit",
+                            "Closing balance", "Interest", "Expected refund"], rows) +
+                "<h3>Transaction-wise fair value working</h3>" +
+                html_table(["Tranche", "Date", "Amount", "Market rate %", "Interest paid %", "Fair value",
+                            "Discount added to ROU", "Refund date (original)", "Refund date (current)",
+                            "Outstanding"], tr_rows) + "<br>" + ev)
 
 
 # =========================================================================== payment schedule
@@ -397,7 +582,7 @@ class PaymentSchedulePage(Page):
             ("lease_id", "Lease ID", ""), ("version", "Version", ""), ("period_no", "Period", "int"),
             ("month", "Month", ""), ("due_date", "Payment due date", "date"), ("timing", "Advance / Arrears", ""),
             ("opening_rent", "Opening rent", "money"), ("escalation", "Escalation amount", "money"),
-            ("revised_rent", "Revised rent", "money"), ("rent_free", "Rent-free months", "int"),
+            ("revised_rent", "Revised rent", "money"), ("rent_free", "Rent-free days", "int"),
             ("eligible", "Eligible lease payment", "money"), ("non_lease", "Non-lease component", "money"),
             ("gst", "GST", "money"), ("total", "Total payable", "money"), ("status", "Payment status", ""),
             ("actual_date", "Actual payment date", "date"), ("actual_amount", "Actual amount", "money"),
@@ -442,7 +627,7 @@ class PaymentSchedulePage(Page):
             out.append({"lease_id": lid, "version": p.version_label, "period_no": p.period_no,
                         "month": p.period_start.strftime("%b-%Y"), "due_date": p.due_date, "timing": p.timing,
                         "opening_rent": p.opening_rent, "escalation": p.escalation_amount,
-                        "revised_rent": p.revised_rent, "rent_free": p.rent_free_months, "eligible": p.eligible_payment,
+                        "revised_rent": p.revised_rent, "rent_free": p.rent_free_days, "eligible": p.eligible_payment,
                         "non_lease": p.non_lease, "gst": p.gst, "total": p.total_payable, "status": status,
                         "actual_date": acts[-1]["actual_payment_date"] if acts else None,
                         "actual_amount": paid if acts else None,
@@ -509,12 +694,14 @@ class CalculationsPage(Page):
                                    ("monthly_rent", "Monthly rent", "money"), ("payment", "Lease payment", "money"),
                                    ("t_months", "t (months)", ""), ("discount_factor", "Discount factor", ""),
                                    ("present_value", "Present value", "money")], search=False)
-        from ..excel.workbook import LIAB_COLS, ROU_COLS, SD_COLS
+        from ..excel.workbook import LIAB_COLS, PROV_COLS, ROU_COLS, SD_COLS
         mk = lambda cols: SearchableTable([("month", "Month", "")] + [(k, h, "money") for k, h in cols], search=False)
-        self.liab, self.rou, self.sd = mk(LIAB_COLS), mk(ROU_COLS), mk(SD_COLS)
+        self.liab, self.rou, self.sd, self.prov = mk(LIAB_COLS), mk(ROU_COLS), mk(SD_COLS), mk(PROV_COLS)
+        self.compare = SearchableTable([("month", "Month", "")], search=False)
         self.events = QTextBrowser()
         for w, t in ((self.summary, "Summary"), (self.pv, "Initial PV workings"), (self.liab, "Lease liability"),
-                     (self.rou, "ROU asset"), (self.sd, "Security deposit"), (self.events, "Events")):
+                     (self.rou, "ROU asset"), (self.sd, "Security deposit"), (self.prov, "Restoration provision"),
+                     (self.compare, "Version comparison"), (self.events, "Events")):
             self.tabs.addTab(w, t)
         self.root.addWidget(self.tabs, 1)
 
@@ -556,7 +743,10 @@ class CalculationsPage(Page):
         self.pv.set_rows([dict(w, t_months=f"{w['t_months']:.4f}", discount_factor=f"{w['discount_factor']:.8f}")
                           for w in res.initial_workings])
         rows = [dict(r.values, month=r.month.strftime("%b-%Y"), _sort_month=r.month.isoformat()) for r in res.months]
-        for t in (self.liab, self.rou, self.sd):
+        cols, crows = xl.version_comparison(res)
+        self.compare.model.columns = [("month", "Month", "")] + [(c, c, "money") for c in cols]
+        self.compare.set_rows(crows)
+        for t in (self.liab, self.rou, self.sd, self.prov):
             t.set_rows(rows)
         self.events.setHtml("".join(_event_html(res, e.ref) + "<br>" for e in res.events if e.kind != "INIT"))
 

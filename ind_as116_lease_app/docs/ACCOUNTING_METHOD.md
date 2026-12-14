@@ -14,7 +14,7 @@ independent of the desktop screens.
 The defaults are monthly / nominal (IBR ÷ 12). Changing them in Settings changes every calculation
 (approved / posted journals already stored are not altered).
 
-## 2. Lease payments and rent escalation
+## 2. Lease payments, rent escalation and rent-free periods
 
 * Lease months are anchored on the commencement date (for example, 15 Oct to 14 Nov).
 * Monthly rent is taken from the lease master; escalation rules in the Rent Escalation Register are
@@ -23,10 +23,15 @@ The defaults are monthly / nominal (IBR ÷ 12). Changing them in Settings change
   * Absolute amount: revised rent = existing rent + amount.
   * Frequency 12 means the rule repeats every 12 months until the next rule's effective date.
     Frequency 0 means one-time.
-  * An escalation applies from the first lease month starting on or after its effective date.
-* Rent-free months carry zero lease payment; escalation continues to compound underneath.
-* Periodic payment = sum of the monthly rents in the period (quarterly = 3 months), so an escalation
-  falling inside a quarter is handled correctly. A broken final month is pro-rated on days.
+* **Mid-month changes are pro-rated by days** within the lease month. Example: escalation on 16 April
+  in a 30-day month → 15 days at the old rent + 15 days at the new rent.
+* **Rent-free periods** (Rent-Free Periods register, or "rent-free months" from commencement in the
+  lease master) can fall anywhere in the lease term and can waive all or part of the rent (waiver %).
+  They are part of the contractual payment profile, are included in the initial lease liability and
+  are **not lease modifications**. Mid-month start / end dates are pro-rated by days. Escalation
+  continues to compound underneath a rent-free period.
+* Periodic payment = sum of the monthly rents in the period (quarterly = 3 months). A broken final
+  month is pro-rated on days.
 * Due date: Advance = first day of the period; Arrears = last day of the period (settled at the end of that day).
 * GST and non-lease components (CAM) are tracked separately and are **excluded** from the lease
   liability; they are expensed or taken as input credit in the rent journal.
@@ -67,21 +72,39 @@ The defaults are monthly / nominal (IBR ÷ 12). Changing them in Settings change
     remaining term): the ROU and liability are first reduced by the proportion f, with the
     difference taken to P&L as gain or loss (46(a)). The gross block and accumulated depreciation
     are reduced proportionately.
-  * **Remaining remeasurement** (and all other modifications, such as an extension or rent change)
-    adjusts the ROU (46(b)). If the ROU would go negative, the excess goes to P&L.
+  * **Remaining remeasurement** (and all other modifications, such as an extension, rent change or
+    change of payment frequency / advance-arrears timing) adjusts the ROU (46(b)). If the ROU would
+    go negative, the excess goes to P&L.
+* **Change in lease end** (extension or reduction) also re-estimates, with the change adjusted to the
+  ROU of the same lease:
+  * the **expected refund date of security deposits** that follow the lease end (refund date blank
+    or equal to the old lease end) – remeasured at the deposit's original effective rate
+    (Ind AS 109 B5.4.6);
+  * the **restoration provision**: the expected cost at the old end date is discounted to the new
+    end date at the provision rate (Ind AS 16 Appendix A / Ind AS 37).
+* Several modifications can be made to one lease; each creates a new version. The *Version
+  comparison* tab and Excel sheet show payments under every version side by side.
 * Revised rent: blank = continue the current rent. Escalations: "Continue existing escalation
   clauses = Yes" keeps the original clauses. Otherwise, only the revised escalation rule applies.
-* The original calculation is kept as version *Original*; each modification adds a version.
-* Only **Approved** modifications are accounted for. Escalations already in the original contract
-  are never treated as modifications.
+* **Approval workflow:** new modifications and terminations start as *Draft* (Excel imports as
+  *Pending approval*). Only **Approved** records are accounted for. The *Approve* button shows the
+  impact first; above the approval threshold (Settings) an approval reference is mandatory. Approver,
+  date, reference and impact are recorded; approved records are locked. *Withdraw approval* (with a
+  reason) is blocked once journals from the effective month are approved / posted.
 
 ## 6. Terminations
 
 * **Full:** the effective date is the first day the lease no longer applies. Payments due on or after
   that date are cancelled. The liability, gross block and accumulated depreciation are
-  derecognised. Gain/(loss) = liability − ROU (net) − termination payment.
+  derecognised. In the **same termination entry** the following can be settled:
+  * security deposit refunded by the landlord (carrying amount derecognised; difference from cash to
+    "Gain / loss on early refund of security deposit");
+  * security deposit forfeited / adjusted by the landlord (carrying amount expensed);
+  * restoration provision settled at the actual cost (difference to gain / loss on termination).
+  Gain/(loss) = liability − ROU (net) − termination payment + (restoration provision − actual cost).
 * **Partial:** processed as a decrease in scope of the surrendered % (46(a)). The revised rent
-  defaults to current rent × (1 − %). Gain/(loss) includes the termination payment.
+  defaults to current rent × (1 − %) and **fixed-amount escalations are scaled by (1 − %)**.
+  Gain/(loss) includes the termination payment. Several partial terminations are allowed.
 
 ## 7. Security deposits (Ind AS 109 / Ind AS 116)
 
@@ -105,8 +128,17 @@ The defaults are monthly / nominal (IBR ÷ 12). Changing them in Settings change
 * **Refunds** are applied first-in-first-out. The carrying amount of the refunded portion is
   derecognised. Any difference from cash (an early refund) goes to P&L ("Gain / loss on early refund
   of security deposit").
-* **Interest-bearing at a market rate:** carried at nominal (no discounting).
+* **Interest-bearing below the market rate:** fair value = PV at the market rate of the refund plus
+  the contractual interest: N × [vᵀ + c × (1 − vᵀ) / i]. Only the shortfall is a discount added to the
+  ROU. Contractual interest is accrued monthly (Dr Interest receivable, Cr Interest income) and the
+  discount unwinds on top, so total income = carrying amount × market rate.
+* **Interest-bearing at (or above) the market rate:** carried at nominal; contractual interest accrued.
+* **Forfeiture** (movement type, or on a full termination): the carrying amount of the forfeited
+  part (first-in-first-out) is expensed.
 * **Non-refundable:** treated as a lease payment and added to the ROU.
+* **Security Deposit Master** (Security Deposits → second tab) summarises each lease as at any month,
+  and *Export deposit calculation report* gives tranche-wise fair-value workings, all transactions and
+  month-end carrying amounts per tranche.
 
 ## 8. Journals generated per month
 
@@ -119,8 +151,11 @@ The defaults are monthly / nominal (IBR ÷ 12). Changing them in Settings change
 | SD_ADDITION | Dr Security deposit (FV), Dr ROU (discount) / Cr Bank |
 | SD_REFUND | Dr Bank / Cr Security deposit (carrying), Cr/Dr Early-refund gain/loss |
 | SD_UNWINDING | Dr Security deposit / Cr Interest income |
-| LEASE_MODIFICATION | Dr/Cr ROU gross and accumulated depreciation, Dr/Cr Lease liability, Gain/loss |
-| LEASE_TERMINATION | Dr Lease liability, Dr Accumulated depreciation / Cr ROU gross, Cr Termination payable, Gain/loss |
+| LEASE_MODIFICATION | Dr/Cr ROU gross and accumulated depreciation, Dr/Cr Lease liability, Dr/Cr Security deposit and Restoration provision (when the lease end changes), Gain/loss |
+| LEASE_TERMINATION | Dr Lease liability, Dr Accumulated depreciation / Cr ROU gross, Cr Termination payable, Gain/loss; on a full termination also deposit refund / forfeiture and restoration settlement |
+| SD_FORFEITURE | Dr Security deposit forfeited (expense) / Cr Security deposit |
+| SD_CONTRACT_INTEREST | Dr Interest receivable on deposits / Cr Interest income |
+| RESTORATION_UNWINDING | Dr Finance cost – unwinding of restoration provision / Cr Restoration provision |
 
 The rental entry credits *Lease rent payable*. The actual bank payment is recorded in the AP module,
 which keeps the lease accounting independent of payment timing. Every voucher is checked to
@@ -135,15 +170,17 @@ balance before it is saved.
 4. Early refund difference taken to P&L. This is economically equivalent to a revision of expected
    cash flows under Ind AS 109 B5.4.6.
 5. Term-reduction proportion f measured on remaining days.
-6. Escalation effective dates aligned with lease-month starts.
+6. Mid-month escalations and rent-free dates pro-rated by days (confirmed by Finance); rent-free
+   periods agreed in the contract are not modifications (confirmed by Finance).
+7. Restoration provision discount rate: lease field, else the lease IBR, kept constant; remeasured
+   only when the lease end changes. It is not reduced on a partial termination.
+8. Deposit and restoration remeasurements on a change of lease end are adjusted to the ROU.
 
-## 10. Known Phase 1 limitations (planned for Phase 2)
+## 10. Not yet in scope
 
-* Unwinding of the restoration provision (Ind AS 37) is not yet automated. The provision is
-  recognised at PV in the ROU only.
-* A modification that changes the lease end does not yet re-estimate the expected refund date of
-  existing deposits.
-* An absolute-amount escalation that continues after a partial termination is not scaled down.
-  Enter revised escalation terms on the termination or modification if needed.
-* Impairment of the ROU, the short-term / low-value exemptions and variable payments are not yet in
-  scope.
+* Impairment of the ROU, the short-term / low-value exemptions and variable payments.
+* A rent-free period agreed *after* commencement is entered in the same register and recalculates the
+  lease from commencement (as instructed: no modification). Journals already approved / posted are
+  never changed; if such a period is added late, review the next month's journals.
+* Restoration provision at the natural end of a lease stays in the books (unwinding stops) until the
+  actual cost is booked manually.

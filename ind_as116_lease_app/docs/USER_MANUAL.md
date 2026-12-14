@@ -18,12 +18,13 @@ All data is stored in one local SQLite file:
 |---|---|
 | Dashboard | Portfolio KPIs for any month: active, new, modified and terminated leases; ROU; liability (current and non-current); deposits; the month's depreciation, interest and rent; upcoming expiries, escalations and refunds |
 | Lease Master | Add, edit, delete, search and import leases. The bottom panel shows the initial liability and ROU of the selected lease |
-| Rent Escalation | Percentage and absolute escalation rules. The bottom panel shows the expanded rent steps (existing rent, revised rent, next escalation date) |
+| Rent Escalation | Percentage and absolute escalation rules. The bottom panel shows the expanded rent steps (existing rent, revised rent, next escalation date). Mid-month escalation dates are pro-rated by days |
+| Rent-Free Periods | Rent-free (or part-waiver %) periods anywhere in the lease. Not a modification. The bottom panel shows the payments affected |
 | Payment Schedule | The generated schedule per lease. Export it, download the actual-payments template, and upload actual payment date and amount to see the status (Paid, Partially paid, Overdue) |
-| Lease Calculations | Lease-wise workings: summary, initial PV table, liability, ROU and deposit schedules, events. Export to Excel (includes live PV formulas) or export consolidated schedules |
-| Modifications | The modification register. Only *Approved* records are accounted for. The bottom panel shows the remeasurement: liability before and after, ROU adjustment, gain/loss |
-| Terminations | Full and partial terminations, with the derecognition result |
-| Security Deposits | Original and additional deposits and refunds. The bottom panel shows the deposit summary and the fair-value working |
+| Lease Calculations | Lease-wise workings: summary, initial PV table, liability, ROU, deposit and restoration-provision schedules, **version comparison** (original vs every modified version), events. Export to Excel (includes live PV formulas) or export consolidated schedules |
+| Modifications | The modification register with **Approve / Reject / Withdraw approval**. The bottom panel previews the impact before approval and shows the approved result after |
+| Terminations | Full and partial terminations with the same approval buttons. A full termination can settle the deposit refund, forfeiture and restoration provision in one entry |
+| Security Deposits | Tab 1: original and additional deposits, refunds and forfeitures (bottom panel: tranche-wise fair-value working). Tab 2: **Security Deposit Master** - summary per lease as at any month, and the deposit calculation report (Excel) |
 | Monthly Accounting | Select a month and year, click **Generate monthly entries**, filter by lease, entity, location, journal type and status, then view the lines, the account-wise summary and the opening/closing balances. **Approve**, **Mark as posted**, **Export Excel / ERP** |
 | GL Reconciliation | GL upload template (the full screen comes in Phase 3) |
 | Reports | Consolidated schedules and master-data export (disclosures and PDF come in Phase 4) |
@@ -54,6 +55,15 @@ To correct inputs after a Draft has been generated, change the records and click
    numbers, allowed values, whether the lease exists, and escalation consistency.
    **If any row fails, nothing is imported**, and an error report (`<file>_ERRORS.xlsx`, listing the
    row, key and error) is saved next to the file.
+
+## Approving a modification or termination
+
+1. Add the record (status *Draft*). Select it: the bottom panel shows the accounting impact if approved.
+2. Click **Approve**, check the impact, enter the approver and - if the liability impact exceeds the
+   approval threshold in Settings - the approval reference (CFO / Board). The record is now in the
+   accounts and locked.
+3. To change an approved record, click **Withdraw approval** (reason required). This is blocked once
+   journals from its effective month have been approved or posted.
 
 ## Controls
 

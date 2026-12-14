@@ -31,14 +31,14 @@ from __future__ import annotations
 
 import heapq
 import itertools
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Optional
 
 from .dates import TimeBasis, add_months, month_start, next_month_start
 from .decimal_utils import D, ONE, ZERO, r2
-from .models import DepositMovementInput, LeaseInput, ModificationInput, TerminationInput
+from .models import DepositMovementInput, LeaseInput, ModificationInput, RentFreePeriod, TerminationInput
 from .rent import Payment, TermsVersion, generate_payments
 
 # event priorities at the same instant
@@ -50,7 +50,9 @@ MONTH_FIELDS = [
     "rou_gross_open", "rou_accdep_open", "rou_open", "rou_addition", "rou_addition_sd", "rou_mod_gross",
     "rou_mod_accdep", "rou_term_gross", "rou_term_accdep", "rou_depreciation",
     "rou_gross_close", "rou_accdep_close", "rou_close",
-    "sd_open", "sd_addition", "sd_unwinding", "sd_refund", "sd_close", "sd_nominal_close",
+    "sd_open", "sd_addition", "sd_unwinding", "sd_refund", "sd_forfeit", "sd_remeasurement", "sd_close",
+    "sd_nominal_close", "sd_contract_interest",
+    "prov_open", "prov_initial", "prov_unwinding", "prov_remeasurement", "prov_settlement", "prov_close",
     "rent_eligible", "rent_non_lease", "rent_gst", "rent_total",
     "liab_current", "liab_non_current",
 ]
@@ -89,6 +91,8 @@ class LeaseResult:
     initial_workings: list            # PV table rows
     warnings: list
     summary: dict
+    deposit_tranches: list = field(default_factory=list)   # transaction-wise deposit workings
+    deposit_monthly: dict = field(default_factory=dict)    # tranche ref -> {month: (carrying, nominal)}
 
     def month(self, m: date) -> Optional[MonthRow]:
         m = month_start(m)
@@ -107,30 +111,57 @@ class LeaseResult:
 
 
 class _Tranche:
-    def __init__(self, ref, d, nominal, rate, refund_date, carry_discounted):
+    """One deposit payment (original or additional), measured at amortised cost.
+
+    Carrying amount = PV at the market rate of the remaining cash flows:
+        refund at the expected refund date + contractual interest (if any) until then
+        = outstanding x [ v^T + c x (1 - v^T) / i ]
+    where i = market monthly rate, c = contractual monthly rate, T = months to refund.
+    Interest-free: c = 0.  At or above market rate: carried at nominal."""
+
+    def __init__(self, ref, d, nominal, rate, refund_date, carry_discounted, contract_rate=ZERO,
+                 linked_to_end=False):
         self.ref, self.date, self.nominal, self.rate = ref, d, D(nominal), D(rate)
         self.refund_date, self.discounted = refund_date, carry_discounted
+        self.contract_rate = D(contract_rate)
+        self.linked_to_end = linked_to_end
         self.outstanding = D(nominal)
+        self.initial_refund_date = refund_date
 
     def carrying(self, basis: TimeBasis, at: date) -> Decimal:
         if not self.discounted or at >= self.refund_date:
             return self.outstanding
-        return self.outstanding / basis.growth(self.rate, self.date, at, self.refund_date)
+        vT = ONE / basis.growth(self.rate, self.date, at, self.refund_date)
+        if self.contract_rate > 0:
+            i = basis.monthly_rate(self.rate)
+            c = basis.monthly_rate(self.contract_rate)
+            return self.outstanding * (vT + c * (ONE - vT) / i)
+        return self.outstanding * vT
+
+
+def rent_free_list(lease: LeaseInput) -> list:
+    """Rent-free months at the start (lease master) + rent-free periods anywhere in the term."""
+    out = list(lease.rent_free_periods)
+    if lease.rent_free_months:
+        out.append(RentFreePeriod(lease.commencement,
+                                  add_months(lease.commencement, lease.rent_free_months) - timedelta(days=1),
+                                  D(100), "Lease master"))
+    return out
 
 
 def build_version0(lease: LeaseInput) -> TermsVersion:
-    rf_end = add_months(lease.commencement, lease.rent_free_months) if lease.rent_free_months else None
     return TermsVersion(0, lease.commencement, lease.end_date, D(lease.monthly_rent),
                         list(lease.escalations), lease.frequency_months, lease.timing,
-                        D(lease.annual_rate), rf_end, D(lease.gst_rate), D(lease.non_lease_monthly),
-                        "Original")
+                        D(lease.annual_rate), rent_free_list(lease), D(lease.gst_rate),
+                        D(lease.non_lease_monthly), "Original")
 
 
 def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseResult:
     warnings: list[str] = []
     v0 = build_version0(lease)
     versions = [v0]
-    all_payments: list[Payment] = list(generate_payments(v0))
+    payments0 = generate_payments(v0)
+    all_payments: list[Payment] = list(payments0)
     effective: list[Payment] = []
     events: list[AccountingEvent] = []
 
@@ -155,7 +186,8 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             warnings.append(f"{obj.ref}: effective date must be after commencement - ignored")
     changes = [c for c in changes if c[1] > lease.commencement]
 
-    deposits = sorted(lease.deposits, key=lambda x: (x.movement_date, 0 if x.kind != "Refund" else 1))
+    deposits = sorted(lease.deposits,
+                      key=lambda x: (x.movement_date, 1 if x.kind in ("Refund", "Forfeiture") else 0))
 
     # ---- month range
     last = lease.end_date
@@ -164,7 +196,7 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             last = max(last, obj.revised_end_date)
     for dm in deposits:
         last = max(last, dm.movement_date)
-        if dm.kind != "Refund":
+        if dm.kind not in ("Refund", "Forfeiture"):
             last = max(last, dm.expected_refund_date or lease.end_date)
     first = min([lease.commencement] + [dm.movement_date for dm in deposits])
     first_month = month_start(first)
@@ -182,13 +214,12 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
         m = next_month_start(m)
     push(lease.commencement, P_INIT, "INIT")
 
-    def push_payments(v: TermsVersion, from_date: Optional[date] = None):
-        for p in generate_payments(v):
-            if from_date and p.due_date < from_date:
-                continue
+    def push_payments(pays: list):
+        # the SAME Payment objects as in all_payments, so 'accounted' can be matched by identity
+        for p in pays:
             push(p.instant, P_ADVANCE if p.timing == "Advance" else P_ARREARS, "PAY", p)
 
-    push_payments(v0)
+    push_payments(payments0)
     push(v0.end_date + timedelta(days=1), P_END, "END", 0)
     for kind, d, obj in changes:
         push(d, P_MODTERM, kind, obj)
@@ -200,7 +231,9 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
         "L": ZERO, "NET": ZERO, "G_r": ZERO, "active": False, "ended": False,
         "version": v0, "net_reset": ZERO, "t_reset": ZERO, "t_end": ZERO,
         "pending_prepaid": ZERO, "pending_sd": ZERO, "pay_list": generate_payments(v0),
+        "P": ZERO, "prov_active": False,
     }
+    prov_rate = D(lease.restoration_rate) if lease.restoration_rate not in (None, "") else D(lease.annual_rate)
     tranches: list[_Tranche] = []
     exact = {}       # month -> dict of exact accumulators
     rnd = {}         # month -> dict of rounded event amounts
@@ -239,9 +272,17 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
                 dep = min(dep, st["NET"])
                 st["NET"] -= dep
                 e["rou_depreciation"] += dep
+        if st["prov_active"] and st["P"]:
+            unw = st["P"] * (basis.growth(prov_rate, lease.commencement, cur, to) - ONE)
+            st["P"] += unw
+            e["prov_unwinding"] += unw
         for tr in tranches:
             if tr.outstanding > 0:
                 e["sd_unwinding"] += tr.carrying(basis, to) - tr.carrying(basis, cur)
+                if tr.contract_rate > 0 and cur < tr.refund_date:
+                    stop = min(to, tr.refund_date)
+                    dt = basis.t(tr.date, stop) - basis.t(tr.date, cur)
+                    e["sd_contract_interest"] += tr.outstanding * basis.monthly_rate(tr.contract_rate) * dt
         cur = to
 
     def liability_in_12_months(now: date) -> Decimal:
@@ -268,6 +309,22 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
     def sd_nominal():
         return sum((tr.outstanding for tr in tranches), ZERO)
 
+    def take_fifo(amount: Decimal, at: date):
+        """Remove `amount` of deposit (oldest first); returns (carrying removed, nominal removed)."""
+        remaining, carry = D(amount), ZERO
+        for tr in tranches:
+            if remaining <= 0:
+                break
+            if tr.outstanding <= 0:
+                continue
+            take = min(remaining, tr.outstanding)
+            carry += tr.carrying(basis, at) * take / tr.outstanding
+            tr.outstanding -= take
+            remaining -= take
+        return carry, D(amount) - remaining
+
+    deposit_monthly = {}
+
     while heap:
         instant, prio, _, kind, payload = heapq.heappop(heap)
         accrue(instant)
@@ -275,8 +332,10 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
         if kind == "MONTH":
             prev = add_months(payload, -1)
             snap[prev] = {"L": st["L"], "NET": st["NET"], "G_r": st["G_r"],
-                          "SD": sd_carrying(instant), "SDN": sd_nominal(),
+                          "SD": sd_carrying(instant), "SDN": sd_nominal(), "P": st["P"],
                           "L12": liability_in_12_months(instant)}
+            for tr in tranches:
+                deposit_monthly.setdefault(tr.ref, {})[prev] = (tr.carrying(basis, instant), tr.outstanding)
             continue
 
         if kind == "INIT":
@@ -297,6 +356,9 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             st["L"] = L0
             st["NET"] = L0 + others
             st["active"] = True
+            if D(lease.restoration):
+                st["P"] = D(lease.restoration)
+                st["prov_active"] = True
             reset_dep(instant)
             L0_r = r2(L0)
             rou_r = L0_r + others
@@ -307,6 +369,7 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             rb["liab_initial"] += L0_r
             rb["rou_addition"] += rou_r
             rb["rou_addition_sd"] += st["pending_sd"]
+            rb["prov_initial"] += D(lease.restoration)
             events.append(AccountingEvent(instant, "INIT", lease.lease_id, {
                 "rou": rou_r, "liability": L0_r, "prepaid": D(lease.prepaid) + st["pending_prepaid"],
                 "sd_discount": st["pending_sd"],
@@ -329,6 +392,10 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             st["NET"] = ZERO
             st["active"] = False
             st["ended"] = True
+            if st["prov_active"]:
+                st["prov_active"] = False     # provision reaches the expected cost at lease end
+                warnings.append(f"Restoration provision {r2(st['P'])} at lease end - settle it with the "
+                                "actual restoration cost")
             continue
 
         if kind == "PAY":
@@ -350,27 +417,21 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             dm: DepositMovementInput = payload
             mb = month_start(instant)
             rb = bucket(rnd, mb)
-            if dm.kind == "Refund":
-                remaining = D(dm.amount)
-                carry_r_total = ZERO
-                if remaining > sd_nominal() + D("0.005"):
-                    warnings.append(f"{dm.ref}: refund {remaining} exceeds deposit balance {sd_nominal()}")
-                for tr in tranches:
-                    if remaining <= 0:
-                        break
-                    if tr.outstanding <= 0:
-                        continue
-                    take = min(remaining, tr.outstanding)
-                    share = tr.carrying(basis, instant) * take / tr.outstanding
-                    tr.outstanding -= take
-                    remaining -= take
-                    carry_r_total += share
-                carry_r = r2(carry_r_total)
-                refunded = D(dm.amount) - remaining
-                rb["sd_refund"] += carry_r
-                events.append(AccountingEvent(instant, "SD_REFUND", dm.ref, {
-                    "cash": refunded, "carrying": carry_r, "difference": refunded - carry_r},
-                    "Security deposit refund"))
+            if dm.kind in ("Refund", "Forfeiture"):
+                if D(dm.amount) > sd_nominal() + D("0.005"):
+                    warnings.append(f"{dm.ref}: {dm.kind.lower()} {dm.amount} exceeds deposit balance {r2(sd_nominal())}")
+                carry_exact, taken = take_fifo(dm.amount, instant)
+                carry_r = r2(carry_exact)
+                if dm.kind == "Refund":
+                    rb["sd_refund"] += carry_r
+                    events.append(AccountingEvent(instant, "SD_REFUND", dm.ref, {
+                        "cash": taken, "carrying": carry_r, "difference": taken - carry_r},
+                        "Security deposit refund"))
+                else:
+                    rb["sd_forfeit"] += carry_r
+                    events.append(AccountingEvent(instant, "SD_FORFEIT", dm.ref, {
+                        "nominal": taken, "carrying": carry_r},
+                        "Security deposit forfeited / adjusted by the landlord - expensed"))
                 continue
             nominal = D(dm.amount)
             if not dm.refundable:
@@ -388,9 +449,13 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
                     "Non-refundable deposit treated as lease payment"))
                 continue
             rate = D(dm.annual_rate if dm.annual_rate not in (None, "") else lease.annual_rate)
-            refund_date = dm.expected_refund_date or st["version"].end_date
-            discounted = bool(dm.interest_free) and refund_date > instant and rate > 0
-            tr = _Tranche(dm.ref, instant, nominal, rate, refund_date, discounted)
+            lease_end_now = st["version"].end_date if st["version"].version_no >= 0 else lease.end_date
+            refund_date = dm.expected_refund_date or lease_end_now
+            contract = ZERO if dm.interest_free else D(dm.contract_rate)
+            # discounted when interest-free, or when the deposit earns less than the market rate
+            discounted = refund_date > instant and rate > 0 and (bool(dm.interest_free) or contract < rate)
+            tr = _Tranche(dm.ref, instant, nominal, rate, refund_date, discounted, contract,
+                          linked_to_end=(dm.expected_refund_date in (None, lease_end_now)))
             fv = tr.carrying(basis, instant)
             fv_r = r2(fv)
             diff = nominal - fv_r
@@ -399,7 +464,7 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             # sub-paisa rounding of fair value goes to unwinding of this month
             bucket(exact, mb)["sd_unwinding"] -= (fv - fv_r)
             amounts = {"cash": nominal, "fair_value": fv_r, "rou": ZERO, "prepaid": ZERO, "pnl": ZERO,
-                       "rate": rate, "refund_date": refund_date}
+                       "rate": rate, "contract_rate": contract, "refund_date": refund_date}
             # Ind AS 116 / 109: the difference between the deposit paid and its fair value is an
             # additional lease payment -> added to the ROU asset of the SAME lease and depreciated
             # (with the rest of the ROU) over the remaining lease term.
@@ -431,18 +496,45 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             L_r = r2(L_b)
             A_r = G_r - r2(NET_b)
             X = D(t.termination_payment)
-            gain_r = L_r - (G_r - A_r) - X
             mb = month_start(instant)
             e = bucket(exact, mb)
-            e["liab_termination"] -= L_b
             rb = bucket(rnd, mb)
+            amounts = {"liability": L_r, "rou_gross": G_r, "rou_accdep": A_r, "rou_net": G_r - A_r,
+                       "termination_payment": X}
+            # restoration provision settled in the same entry (difference to gain / loss)
+            prov_gain = ZERO
+            if t.settle_restoration and st["P"]:
+                P_r = r2(st["P"])
+                S = D(t.restoration_settlement)
+                prov_gain = P_r - S
+                rb["prov_settlement"] -= P_r
+                amounts.update(restoration_provision=P_r, restoration_settlement=S, restoration_gain=prov_gain)
+                st["P"] = ZERO
+            elif st["P"]:
+                warnings.append(f"{t.ref}: restoration provision {r2(st['P'])} not settled on termination - "
+                                "unwinding stopped; settle it when the restoration is done")
+            st["prov_active"] = False
+            # security deposit refunded / forfeited in the same entry
+            if D(t.deposit_refund):
+                c, taken = take_fifo(t.deposit_refund, instant)
+                c_r = r2(c)
+                rb["sd_refund"] += c_r
+                amounts.update(deposit_refund=taken, deposit_refund_carrying=c_r, deposit_refund_difference=taken - c_r)
+            if D(t.deposit_forfeit):
+                c, taken = take_fifo(t.deposit_forfeit, instant)
+                c_r = r2(c)
+                rb["sd_forfeit"] += c_r
+                amounts.update(deposit_forfeit=taken, deposit_forfeit_carrying=c_r)
+            if sd_nominal() > D("0.005"):
+                warnings.append(f"{t.ref}: deposit balance {r2(sd_nominal())} still outstanding after termination")
+            gain_r = L_r - (G_r - A_r) - X + prov_gain
+            amounts["gain_loss"] = gain_r
+            e["liab_termination"] -= L_b
             rb["liab_termination"] -= L_r
             rb["rou_term_gross"] -= G_r
             rb["rou_term_accdep"] -= A_r
-            events.append(AccountingEvent(instant, "TERMINATION", t.ref, {
-                "liability": L_r, "rou_gross": G_r, "rou_accdep": A_r, "rou_net": G_r - A_r,
-                "termination_payment": X, "gain_loss": gain_r},
-                "Full termination - derecognition of ROU asset and lease liability"))
+            events.append(AccountingEvent(instant, "TERMINATION", t.ref, amounts,
+                                          "Full termination - derecognition of ROU asset and lease liability"))
             st.update(L=ZERO, NET=ZERO, G_r=ZERO, active=False, ended=True)
             st["version"] = TermsVersion(-1, instant, instant, ZERO, [], 1, "Advance", ZERO, label="Terminated")
             continue
@@ -470,13 +562,18 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
                 rules = list(old.rules) + list(mod.revised_escalations)
             else:
                 rules = list(mod.revised_escalations)
+            if mod.is_partial_termination:
+                # fixed-amount escalations shrink with the area surrendered
+                keep = ONE - D(mod.area_reduction_pct) / 100
+                rules = [r if r.esc_type.lower().startswith("p") else replace(r, amount=r2(D(r.amount) * keep))
+                         for r in rules]
             new_end = mod.revised_end_date or old.end_date
             nv = TermsVersion(
                 old.version_no + 1, D_, new_end, base, rules,
                 mod.revised_frequency_months or old.frequency_months,
                 mod.revised_timing or old.timing,
                 D(mod.revised_rate) if mod.revised_rate not in (None, "") else old.annual_rate,
-                old.rent_free_end if (old.rent_free_end and old.rent_free_end > D_) else None,
+                list(old.rent_free),
                 old.gst_rate, old.non_lease_monthly, f"Modified ({mod.ref})")
             new_pay = generate_payments(nv)
             L_new = ZERO
@@ -502,17 +599,42 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             rou_dec = f * NET_b
             L_dec = f * L_b
             adj = L_new - (L_b - L_dec)
-            NET_after = NET_b - rou_dec + adj
-            if NET_after < 0:
-                adj -= NET_after
+            # change in lease end -> re-estimate the refund date of deposits that follow the lease
+            # end (Ind AS 109 B5.4.6, original effective rate) and the restoration settlement date
+            # (Ind AS 16 Appendix A); both changes adjust the ROU asset of this lease.
+            sd_delta = ZERO
+            prov_delta = ZERO
+            if new_end != old.end_date:
+                for tr in tranches:
+                    if tr.outstanding > 0 and tr.linked_to_end:
+                        before = tr.carrying(basis, D_)
+                        tr.refund_date = new_end
+                        if tr.discounted is False and tr.rate > 0 and (tr.contract_rate < tr.rate) and new_end > D_ \
+                                and tr.initial_refund_date > tr.date:
+                            tr.discounted = True
+                        sd_delta += tr.carrying(basis, D_) - before
+                if st["prov_active"] and st["P"]:
+                    fv = st["P"] * basis.growth(prov_rate, lease.commencement, D_, old.end_date + timedelta(days=1))
+                    new_p = fv / basis.growth(prov_rate, lease.commencement, D_, new_end + timedelta(days=1))
+                    prov_delta = new_p - st["P"]
+                    st["P"] = new_p
+            adj_total = adj - sd_delta + prov_delta
+            NET_after = NET_b - rou_dec + adj_total
+            capped = NET_after < 0
+            if capped:
+                adj_total -= NET_after
                 NET_after = ZERO
             gross_dec_r = r2(f * G_r)
             accdep_dec_r = r2(f * A_r)
-            adj_r = r2(adj)
             dL_r = r2(L_new - L_b)
+            sd_r = r2(sd_delta)
+            prov_r = r2(prov_delta)
+            # build the rounded ROU adjustment from its rounded parts so that no paisa residue
+            # appears as gain / loss on a modification that has none
+            adj_r = r2(adj_total) if capped else r2(adj) - sd_r + prov_r
             d_net_r = -(gross_dec_r - accdep_dec_r) + adj_r
             X = D(mod.termination_payment)
-            gain_r = d_net_r - dL_r - X
+            gain_r = d_net_r + sd_r - dL_r - prov_r - X
             mb = month_start(instant)
             e = bucket(exact, mb)
             e["liab_modification"] += L_new - L_b
@@ -520,6 +642,8 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             rb["liab_modification"] += dL_r
             rb["rou_mod_gross"] += -gross_dec_r + adj_r
             rb["rou_mod_accdep"] += -accdep_dec_r
+            rb["sd_remeasurement"] += sd_r
+            rb["prov_remeasurement"] += prov_r
             kind_label = "PARTIAL_TERMINATION" if mod.is_partial_termination else "MODIFICATION"
             events.append(AccountingEvent(instant, kind_label, mod.ref, {
                 "liability_before": r2(L_b), "liability_after": r2(L_new), "liability_change": dL_r,
@@ -528,6 +652,8 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
                 "rou_gross_decrease": gross_dec_r, "rou_accdep_decrease": accdep_dec_r,
                 "rou_remeasurement": adj_r, "rou_gross_change": -gross_dec_r + adj_r,
                 "rou_accdep_change": -accdep_dec_r, "termination_payment": X, "gain_loss": gain_r,
+                "rou_adj_liability": r2(adj), "rou_adj_deposit": -sd_r, "rou_adj_restoration": prov_r,
+                "sd_remeasurement": sd_r, "prov_remeasurement": prov_r,
                 "revised_rate": nv.annual_rate, "revised_end_date": new_end, "revised_rent": base},
                 ("Partial termination (decrease in scope)" if mod.is_partial_termination
                  else f"Lease modification - {mod.mod_type}"), workings))
@@ -539,9 +665,8 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
             versions.append(nv)
             all_payments.extend(new_pay)
             reset_dep(D_)
-            push_payments(nv)
+            push_payments(new_pay)
             push(new_end + timedelta(days=1), P_END, "END", nv.version_no)
-            # deposits whose refund was expected at old end keep their original estimate
             continue
 
     # ---- build rounded monthly rows
@@ -568,8 +693,14 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
         v["rou_open"] = v["rou_gross_open"] - v["rou_accdep_open"]
         for k in ("liab_initial", "liab_payment", "liab_modification", "liab_termination",
                   "rou_addition", "rou_addition_sd", "rou_mod_gross", "rou_mod_accdep", "rou_term_gross", "rou_term_accdep",
-                  "sd_addition", "sd_refund", "rent_eligible", "rent_non_lease", "rent_gst", "rent_total"):
+                  "sd_addition", "sd_refund", "sd_forfeit", "sd_remeasurement", "rent_eligible", "rent_non_lease",
+                  "rent_gst", "rent_total", "prov_initial", "prov_remeasurement", "prov_settlement"):
             v[k] = rb[k]
+        v["prov_open"] = prev.values["prov_close"] if prev else ZERO
+        v["prov_close"] = r2(s["P"])
+        v["prov_unwinding"] = (v["prov_close"] - v["prov_open"] - v["prov_initial"] - v["prov_remeasurement"]
+                               - v["prov_settlement"])
+        v["sd_contract_interest"] = r2(exact.get(m, {}).get("sd_contract_interest", ZERO))
         v["liab_close"] = r2(s["L"])
         v["liab_interest"] = (v["liab_close"] - v["liab_open"] - v["liab_initial"] + v["liab_payment"]
                               - v["liab_modification"] - v["liab_termination"])
@@ -580,7 +711,8 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
                                  - v["rou_mod_accdep"] - v["rou_term_accdep"])
         v["sd_close"] = r2(s["SD"])
         v["sd_nominal_close"] = r2(s["SDN"])
-        v["sd_unwinding"] = v["sd_close"] - v["sd_open"] - v["sd_addition"] + v["sd_refund"]
+        v["sd_unwinding"] = (v["sd_close"] - v["sd_open"] - v["sd_addition"] + v["sd_refund"] + v["sd_forfeit"]
+                             - v["sd_remeasurement"])
         months.append(row)
         prev = row
 
@@ -610,6 +742,19 @@ def calculate_lease(lease: LeaseInput, basis: TimeBasis = TimeBasis()) -> LeaseR
         "total_depreciation": sum((r.values["rou_depreciation"] for r in months), ZERO),
         "lease_term_months": basis.t(v0.anchor, v0.end_date + timedelta(days=1)),
         "monthly_rate": basis.monthly_rate(lease.annual_rate),
+        "restoration_unwinding_total": sum((r.values["prov_unwinding"] for r in months), ZERO),
+        "restoration_rate": prov_rate,
     }
+    tranche_report = []
+    for tr in tranches:
+        ev = next((e for e in events if e.kind == "SD_ADDITION" and e.ref == tr.ref), None)
+        tranche_report.append({
+            "ref": tr.ref, "date": tr.date, "nominal": tr.nominal, "market_rate": tr.rate,
+            "contract_rate": tr.contract_rate, "initial_refund_date": tr.initial_refund_date,
+            "current_refund_date": tr.refund_date, "discounted": tr.discounted,
+            "fair_value": ev.amounts["fair_value"] if ev else tr.nominal,
+            "discount_to_rou": (ev.amounts["rou"] + ev.amounts["prepaid"]) if ev else ZERO,
+            "outstanding": tr.outstanding})
+    monthly_r = {ref: {m: (r2(c), r2(n)) for m, (c, n) in d.items()} for ref, d in deposit_monthly.items()}
     return LeaseResult(lease, versions, all_payments, effective, months, events, initial_workings,
-                       warnings, summary)
+                       warnings, summary, tranche_report, monthly_r)

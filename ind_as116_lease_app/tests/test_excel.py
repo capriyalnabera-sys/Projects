@@ -26,7 +26,7 @@ def test_template_round_trip_and_error_report():
     tmp = Path(tempfile.mkdtemp())
     repo = Repository(Database(tmp / "db.sqlite"))
     files = xl.write_all_templates(tmp / "tpl", repo)
-    assert len(files) == 8
+    assert len(files) == 9
     lm = tmp / "tpl" / "01_Lease_Master_Template.xlsx"
     _copy_example_to_data(lm)
     res = xl.import_register(repo, "lease_master", lm)

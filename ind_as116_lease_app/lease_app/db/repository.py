@@ -16,6 +16,9 @@ class ValidationError(Exception):
         self.errors = errors
 
 
+WORKFLOW_REGISTERS = ("modifications", "terminations")
+
+
 class Repository:
     def __init__(self, db: Database):
         self.db = db
@@ -82,6 +85,8 @@ class Repository:
         rate = D(v["discount_rate"])
         if rate <= 0 or rate > 50:
             e.append("Discount rate / IBR must be between 0 and 50 % p.a.")
+        if v.get("restoration_discount_rate") and not (0 < D(v["restoration_discount_rate"]) <= 50):
+            e.append("Restoration provision discount rate must be between 0 and 50 % p.a.")
         for k in ("security_deposit", "prepaid_lease_rentals", "initial_direct_costs", "lease_incentives",
                   "restoration_provision", "gst_rate", "non_lease_monthly"):
             if D(v.get(k)) < 0:
@@ -128,6 +133,25 @@ class Repository:
             e.append(f"Lease {v['lease_id']} already has an escalation effective {d:%d-%m-%Y} ({dup[0]['escalation_ref']})")
         return e
 
+    def _check_rent_free(self, v, lease, is_new, original_key):
+        e = []
+        c, end = self._lease_window(lease)
+        a, b = self._d(v["start_date"]), self._d(v["end_date"])
+        if a and b and b < a:
+            e.append("Rent-free 'to' date cannot be before the 'from' date")
+        if a and (a < c or a > end) or b and (b < c or b > end):
+            e.append(f"Rent-free period must fall within the lease term ({c:%d-%m-%Y} to {end:%d-%m-%Y})")
+        pct = D(v.get("waiver_pct"))
+        if pct <= 0 or pct > 100:
+            e.append("Rent waived % must be more than 0 and at most 100")
+        if a and b:
+            for r in self.db.query("SELECT * FROM rent_free_periods WHERE lease_id=? AND rent_free_ref IS NOT ?",
+                                   (v["lease_id"], original_key or v.get("rent_free_ref"))):
+                ra, rb_ = self._d(r["start_date"]), self._d(r["end_date"])
+                if a <= rb_ and ra <= b:
+                    e.append(f"Overlaps rent-free period {r['rent_free_ref']} ({ra:%d-%m-%Y} to {rb_:%d-%m-%Y})")
+        return e
+
     def _check_modifications(self, v, lease, is_new, original_key):
         e = []
         c, end = self._lease_window(lease)
@@ -161,6 +185,16 @@ class Repository:
             e.append("Partial termination % must be between 0 and 100")
         if D(v.get("termination_payment")) < 0:
             e.append("Termination payment cannot be negative")
+        for k in ("deposit_refund_on_termination", "deposit_forfeited_on_termination", "restoration_settlement_amount"):
+            if D(v.get(k)) < 0:
+                e.append(f"{REGISTERS['terminations'].field(k).label} cannot be negative")
+        if v["termination_type"] == "Partial" and (D(v.get("deposit_refund_on_termination"))
+                                                    or D(v.get("deposit_forfeited_on_termination"))
+                                                    or v.get("settle_restoration") == "Yes"):
+            e.append("Deposit / restoration settlement fields apply to a full termination only - record "
+                     "partial deposit refunds in the Security Deposit register")
+        if D(v.get("restoration_settlement_amount")) and v.get("settle_restoration") != "Yes":
+            e.append("Set 'Settle restoration provision' to Yes to use the actual restoration cost")
         if v["approval_status"] == "Approved":
             other = self.db.query("SELECT term_ref FROM terminations WHERE lease_id=? AND termination_type='Full' "
                                   "AND approval_status='Approved' AND term_ref IS NOT ?",
@@ -176,23 +210,45 @@ class Repository:
         md, rd = self._d(v["movement_date"]), self._d(v.get("expected_refund_date"))
         if rd and md and rd <= md:
             e.append("Expected refund date must be after the deposit date")
-        if v["movement_type"] == "Refund":
+        if v["movement_type"] in ("Refund", "Forfeiture"):
             bal = D(0)
             for r in self.db.query("SELECT * FROM deposit_movements WHERE lease_id=? AND approval_status='Approved' "
                                    "AND deposit_ref IS NOT ?", (v["lease_id"], original_key or v["deposit_ref"])):
                 if r["refundable"] != "Refundable":
                     continue
-                bal += -D(r["amount"]) if r["movement_type"] == "Refund" else D(r["amount"])
+                bal += -D(r["amount"]) if r["movement_type"] in ("Refund", "Forfeiture") else D(r["amount"])
             if D(v["amount"]) > bal:
-                e.append(f"Refund {v['amount']} exceeds the refundable deposit balance {bal}")
+                e.append(f"{v['movement_type']} {v['amount']} exceeds the refundable deposit balance {bal}")
+        if v.get("contract_interest_rate"):
+            cr = D(v["contract_interest_rate"])
+            if cr < 0 or cr > 50:
+                e.append("Interest paid by landlord must be between 0 and 50 % p.a.")
+            if v.get("interest_type") == "Interest-free" and cr > 0:
+                e.append("An interest-free deposit cannot have an interest rate - choose Interest-bearing")
         if v.get("discount_rate") and not (0 <= D(v["discount_rate"]) <= 50):
             e.append("Deposit discount rate must be between 0 and 50 % p.a.")
         return e
 
     # ------------------------------------------------------------------ write
-    def save(self, reg: Register | str, raw: dict, reason: str = "", original_key=None) -> str:
+    def save(self, reg: Register | str, raw: dict, reason: str = "", original_key=None, system=False) -> str:
+        """system=True: trusted internal load (sample data / approval actions) that may set approval fields."""
         reg = REGISTERS[reg] if isinstance(reg, str) else reg
         is_new = original_key is None
+        if reg.name in WORKFLOW_REGISTERS and not system:
+            raw = dict(raw)
+            if not is_new:
+                old = self.get(reg, original_key)
+                if old and old.get("approval_status") == "Approved":
+                    raise ValidationError([f"{original_key} is Approved and is locked. Use 'Withdraw approval' "
+                                           "(with a reason) before changing it."])
+                for k in ("approval_status", "approved_by", "approved_on", "impact_amount"):
+                    raw[k] = old.get(k) if old else None
+            else:
+                # new records (form or Excel import) always start un-approved
+                status = raw.get("approval_status")
+                raw["approval_status"] = "Pending approval" if status in ("Approved", "Pending approval") else "Draft"
+                for k in ("approved_by", "approved_on", "impact_amount"):
+                    raw[k] = None
         if is_new and not raw.get(reg.key):
             raw = dict(raw, **{reg.key: self.next_key(reg)})
         if not is_new and not raw.get(reg.key):
@@ -218,7 +274,8 @@ class Repository:
             self.db.audit(reg.table, values[reg.key], "UPDATE", {c: old.get(c) for c in changed}, changed,
                           reason or "Edited")
             if reg.name == "lease_master" and values[reg.key] != original_key:
-                for child in ("escalations", "modifications", "terminations", "deposit_movements", "payment_actuals"):
+                for child in ("escalations", "rent_free_periods", "modifications", "terminations", "deposit_movements",
+                              "payment_actuals"):
                     self.db.execute(f"UPDATE {child} SET lease_id=? WHERE lease_id=?", (values[reg.key], original_key))
         return values[reg.key]
 
@@ -227,13 +284,16 @@ class Repository:
         old = self.get(reg, key)
         if old is None:
             return
+        if reg.name in WORKFLOW_REGISTERS and old.get("approval_status") == "Approved":
+            raise ValidationError([f"{key} is Approved - withdraw the approval (with a reason) before deleting it."])
         if reg.name == "lease_master":
             posted = self.db.query("SELECT COUNT(*) n FROM journal_lines WHERE lease_id=? AND status IN ('Approved','Posted')",
                                    (key,))[0]["n"]
             if posted:
                 raise ValidationError([f"Lease {key} has approved/posted journals and cannot be deleted. "
                                        "Change its status instead."])
-            for child in ("escalations", "modifications", "terminations", "deposit_movements", "payment_actuals"):
+            for child in ("escalations", "rent_free_periods", "modifications", "terminations", "deposit_movements",
+                          "payment_actuals"):
                 for r in self.db.query(f"SELECT * FROM {child} WHERE lease_id=?", (key,)):
                     self.db.audit(child, r.get("id"), "DELETE", r, None, f"Cascade from lease {key}: {reason}")
                 self.db.execute(f"DELETE FROM {child} WHERE lease_id=?", (key,))
