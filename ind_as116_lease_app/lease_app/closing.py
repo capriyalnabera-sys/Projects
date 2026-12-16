@@ -21,6 +21,8 @@ from datetime import date, datetime
 
 from .db.repository import ValidationError
 from .engine.dates import add_months, month_end, month_start, ym
+from decimal import Decimal
+
 from .engine.decimal_utils import D, ZERO, r2
 from .registers import REGISTERS
 
@@ -169,26 +171,42 @@ class MonthEnd:
             wb.save(report)
             return 0, errors, report
         now = datetime.now().isoformat(timespec="seconds")
-        for m, entity in {(m, e) for m, e, *_ in rows}:
-            self.db.execute("DELETE FROM gl_balances WHERE month=? AND COALESCE(entity,'')=?", (m, entity))
-        for i, (m, entity, code, name, bal) in enumerate(rows, 1):
-            self.db.execute('INSERT INTO gl_balances(gl_ref, month, entity, account_code, account_name, gl_balance, '
-                            'created_at, created_by) VALUES (?,?,?,?,?,?,?,?)',
-                            (f"GL-{m}-{entity or 'ALL'}-{code}", m, entity, code, name, bal, now, self.db.user))
+        conn = self.db.conn
+        try:                                   # one transaction: the upload is applied completely or not at all
+            for m, entity in {(m, e) for m, e, *_ in rows}:
+                conn.execute("DELETE FROM gl_balances WHERE month=? AND COALESCE(entity,'')=?", (m, entity))
+            for m, entity, code, name, bal in rows:
+                conn.execute('INSERT INTO gl_balances(gl_ref, month, entity, account_code, account_name, gl_balance, '
+                             'created_at, created_by) VALUES (?,?,?,?,?,?,?,?)',
+                             (f"GL-{m}-{entity or 'ALL'}-{code}", m, entity, code, name, bal, now, self.db.user))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        self.db.data_version += 1
         self.db.audit("gl_balances", ",".join(sorted({r[0] for r in rows})), "UPLOAD", None,
                       {"rows": len(rows), "file": str(Path(path).name)}, "GL balance upload")
         return len(rows), [], None
 
     def gl_balance(self, month: date, entity: str, code: str):
-        sql = "SELECT gl_balance FROM gl_balances WHERE month=? AND account_code=?"
-        params = [ym(month), code]
+        """GL balance for one entity, or for the company ('' ): the company-level upload (blank entity) if one
+        exists, otherwise the sum of the entity uploads - never both (no double counting)."""
+        rows = self.db.query("SELECT COALESCE(entity,'') entity, gl_balance FROM gl_balances WHERE month=? AND "
+                             "account_code=?", (ym(month), code))
         if entity:
-            sql += " AND entity=?"
-            params.append(entity)
-        rows = self.db.query(sql, params)
+            rows = [r for r in rows if r["entity"] == entity]
+        elif any(r["entity"] == "" for r in rows):
+            rows = [r for r in rows if r["entity"] == ""]
         if not rows:
             return None
         return sum((D(r["gl_balance"]) for r in rows), ZERO)
+
+    def tolerance(self) -> Decimal:
+        try:
+            t = D(self.db.settings().get("recon_tolerance") or "1")
+            return t if t >= 0 else D("1")
+        except ValueError:
+            return D("1")
 
     # ================================================================== reconciliation
     def schedule_balances(self, month: date, entity: str = "") -> dict:
@@ -214,7 +232,7 @@ class MonthEnd:
         """Build (and store) the reconciliation for a month; keeps reasons / statuses already entered."""
         month = month_start(month)
         accounts = self.db.accounts()
-        tol = D(self.db.settings().get("recon_tolerance") or "1")
+        tol = self.tolerance()
         sched = self.schedule_balances(month, entity)
         stored = {r["account_key"]: r for r in self.db.query(
             "SELECT * FROM gl_recon WHERE month=? AND entity=?", (ym(month), entity))}
@@ -270,12 +288,17 @@ class MonthEnd:
 
     # ================================================================== closure checklist
     def acknowledge(self, month: date, step: int, remark: str):
+        """Acknowledge the warning currently shown for a step. If the warning later changes (new data),
+        the acknowledgement no longer applies and the step must be reviewed again."""
         self._ensure_open(month, "acknowledging a step")
         if not remark.strip():
             raise ValidationError(["A remark is required to acknowledge a warning"])
+        current = next((x for x in self.checklist(month) if x["step"] == step), None)
+        if not current or current["status"] != "Warning":
+            raise ValidationError([f"Step {step} has no warning to acknowledge"])
         now = datetime.now().isoformat(timespec="seconds")
-        self.db.execute("INSERT OR REPLACE INTO close_steps(month, step, ack_by, ack_at, ack_remark) "
-                        "VALUES (?,?,?,?,?)", (ym(month), step, self.db.user, now, remark))
+        self.db.execute("INSERT OR REPLACE INTO close_steps(month, step, ack_by, ack_at, ack_remark, ack_detail) "
+                        "VALUES (?,?,?,?,?,?)", (ym(month), step, self.db.user, now, remark, current["detail"]))
         self.db.audit("close_steps", f"{ym(month)}/{step}", "ACKNOWLEDGE", None, {"remark": remark},
                       "Month-end warning acknowledged")
 
@@ -376,8 +399,15 @@ class MonthEnd:
             put(9, "Pending", "Generate the monthly journals (Monthly Accounting)")
         elif b["status"] == "Reopened":
             put(9, "Pending", "Month reopened - regenerate the journals")
-        elif b["status"] == "Draft" and last_change and b["generated_at"] < last_change:
-            put(9, "Warning", "Data changed after the journals were generated - regenerate the draft")
+        elif self._journals_stale(month):
+            if b["status"] == "Draft":
+                put(9, "Warning", "The lease data changed after the journals were generated - regenerate the draft")
+            elif b["status"] == "Approved":
+                put(9, "Failed", "The lease data changed after the journals were approved - revert the batch to "
+                                 "Draft (Monthly Accounting) and regenerate")
+            else:
+                put(9, "Failed", "The lease data changed after the journals were posted - the posted journals no "
+                                 "longer agree with the schedules; correct the data or record an adjustment")
         else:
             put(9, "Done", f"{b['line_count']} lines, Dr {b['total_debit']} = Cr {b['total_credit']} ({b['status']})")
         # 10-11. GL reconciliation
@@ -386,11 +416,16 @@ class MonthEnd:
             put(10, "Pending", "Upload GL balances for the month (GL Reconciliation)")
             put(11, "Pending", "Reconcile first")
         else:
-            rec = self.reconcile(month, "") if self.status(month) != "Closed" else self.reconcile_stored(month)
+            closed_now = self.status(month) == "Closed"
+            rec = self.reconcile(month, "") if not closed_now else self.reconcile_stored(month)
             missing = [r["account_code"] for r in rec if r["status"] == "No GL balance"]
             put(10, "Warning" if missing else "Done",
                 f"GL balance missing for: {', '.join(missing)}" if missing else "All accounts reconciled")
             open_items = [f"{r['account_code']} ({r['difference']})" for r in rec if r["status"] == "Open"]
+            for ent in [r["e"] for r in self.db.query("SELECT DISTINCT entity e FROM gl_balances WHERE month=? AND "
+                                                      "COALESCE(entity,'')<>''", (key,))]:
+                rows_e = self.reconcile(month, ent) if not closed_now else []
+                open_items += [f"{ent} {r['account_code']} ({r['difference']})" for r in rows_e if r["status"] == "Open"]
             put(11, "Failed" if open_items else "Done",
                 f"Unexplained differences: {', '.join(open_items)}" if open_items else
                 "All differences within tolerance or explained")
@@ -414,22 +449,35 @@ class MonthEnd:
         for n, name in STEPS:
             status, detail = steps[n]
             ack = acks.get(n)
+            ack = ack if (ack and ack.get("ack_detail") == detail) else None     # stale acknowledgement
             ok = status == "Done" or (status == "Warning" and ack is not None)
             out.append({"step": n, "name": name, "status": status, "detail": detail, "ok": ok,
                         "acknowledged": f"{ack['ack_by']}: {ack['ack_remark']}" if ack and status == "Warning" else ""})
         return out
 
     def reconcile_stored(self, month: date) -> list[dict]:
-        return [dict(r, account_code=r["account_key"]) for r in
+        acc = self.db.accounts()
+        return [dict(r, account_code=acc.get(r["account_key"], (r["account_key"],))[0]) for r in
                 self.db.query("SELECT * FROM gl_recon WHERE month=? AND entity=''", (ym(month),))]
+
+    def _journals_stale(self, month: date) -> bool:
+        """True when the stored journals differ from what the current data would generate."""
+        def key(l):
+            return (l["lease_id"], l["account_code"], l["journal_type"], str(D(l["debit"])), str(D(l["credit"])))
+        stored = sorted(key(l) for l in self.svc.stored_lines(month))
+        fresh = sorted(key({"lease_id": l.lease_id, "account_code": l.account_code, "journal_type": l.journal_type,
+                            "debit": l.debit, "credit": l.credit}) for l in self.svc.preview_month(month))
+        return stored != fresh
 
     # ================================================================== close / reopen
     def close(self, month: date, remark: str = ""):
         month = month_start(month)
         self._ensure_open(month, "closing again")
-        prev = add_months(month, -1)
-        if self.svc.batch(prev) and self.status(prev) != "Closed":
-            raise ValidationError([f"Close {prev:%B %Y} first - months are closed in order."])
+        latest = self.latest_closed()
+        if latest and month != add_months(latest, 1):
+            nxt = add_months(latest, 1)
+            raise ValidationError([f"Months are closed in order: the next month to close is {nxt:%B %Y}"
+                                   + (" (this month is already inside the closed period)." if month <= latest else ".")])
         later = self.db.query("SELECT month FROM month_status WHERE status='Closed' AND month>?", (ym(month),))
         if later:
             raise ValidationError([f"A later month ({later[0]['month']}) is already closed."])
@@ -455,6 +503,12 @@ class MonthEnd:
                    if not (v or "").strip()]
         if missing:
             raise ValidationError([f"Reopening needs: {', '.join(missing)}"])
+        later = self.db.query("SELECT month, status FROM journal_batches WHERE month>? AND status IN "
+                              "('Approved','Posted') ORDER BY month LIMIT 1", (ym(month),))
+        if later:
+            raise ValidationError([f"Journals for {later[0]['month']} are already {later[0]['status']}. Reopening "
+                                   f"{month:%B %Y} would change their opening balances - revert or reverse the later "
+                                   "month first."])
         now = datetime.now().isoformat(timespec="seconds")
         b = self.svc.batch(month)
         version = int((b or {}).get("version") or 1)

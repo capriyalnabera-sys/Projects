@@ -16,7 +16,7 @@ All data is stored in one local SQLite file:
 
 | Section | What you do there |
 |---|---|
-| Dashboard | Portfolio KPIs for any month: active, new, modified and terminated leases; ROU; liability (current and non-current); deposits; the month's depreciation, interest and rent; upcoming expiries, escalations and refunds |
+| Dashboard | Portfolio KPIs for any month and entity: active, new, modified, expired and terminated leases; pending approvals; ROU and restoration provision; liability (current / non-current); deposits; depreciation, interest and rentals for the month and year to date; GL reconciliation differences; 12-month trend chart; upcoming expiries, escalations and pending deposit refunds |
 | Lease Master | Add, edit, delete, search and import leases. The bottom panel shows the initial liability and ROU of the selected lease |
 | Rent Escalation | Percentage and absolute escalation rules. The bottom panel shows the expanded rent steps (existing rent, revised rent, next escalation date). Mid-month escalation dates are pro-rated by days |
 | Rent-Free Periods | Rent-free (or part-waiver %) periods anywhere in the lease. Not a modification. The bottom panel shows the payments affected |
@@ -28,7 +28,7 @@ All data is stored in one local SQLite file:
 | Monthly Accounting | Select a month and year, click **Generate monthly entries**, filter by lease, entity, location, journal type and status, then view the lines, the account-wise summary and the opening/closing balances. **Approve**, **Mark as posted**, **Export Excel / ERP** |
 | Month-End Closure | The 14-step checklist for a month: run checks, acknowledge warnings, close, reopen (with approval). Shows the closing / reopening history and archived journal versions |
 | GL Reconciliation | Upload GL balances, compare with the schedules (schedule balance, GL balance, difference), record the reason and resolution status, export |
-| Reports | Consolidated schedules and master-data export (disclosures and PDF come in Phase 4) |
+| Reports | **Ind AS 116 disclosures** for any period and entity - preview on screen, export to Excel or PDF; consolidated schedules; master-data export |
 | Settings | Accounting conventions, deposit rate, backup options, journal account mapping, sample data, all templates |
 | Backup and Restore | Back up now, restore, export all data, and the audit trail (user, time, previous and revised values, reason) |
 
@@ -94,6 +94,15 @@ months can be entered normally.
 reason are mandatory. The closed journals are archived as a numbered version (never overwritten),
 and the month must be regenerated, approved, exported and closed again. Every close / reopen is
 logged with user, time, approver, reference and reason.
+
+## Ind AS 116 disclosures (Phase 4)
+
+**Reports** → choose *From* / *To* month (or **Current financial year**) and the entity → **Preview**.
+The tabs show: internal checks, portfolio summary, ROU movement by class, lease liability movement
+(current / non-current), maturity analysis (undiscounted), amounts in profit or loss, cash flows,
+additions with weighted average IBR, modifications and terminations, security deposits,
+restoration provision, and the lease register. **Export Excel** or **Export PDF** produces the same
+pack. Every movement table is checked to roll forward; a failed check is shown in red.
 
 ## Controls
 

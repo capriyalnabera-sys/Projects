@@ -109,6 +109,9 @@ class Database:
                 if f.key not in existing:
                     cur.execute(f'ALTER TABLE {reg.table} ADD COLUMN "{f.key}" TEXT')
         cur.executescript(EXTRA_SCHEMA)
+        cs = {r[1] for r in cur.execute("PRAGMA table_info(close_steps)")}
+        if "ack_detail" not in cs:
+            cur.execute("ALTER TABLE close_steps ADD COLUMN ack_detail TEXT")
         jb = {r[1] for r in cur.execute("PRAGMA table_info(journal_batches)")}
         for col in ("exported_at", "exported_by", "version"):
             if col not in jb:

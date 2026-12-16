@@ -5,7 +5,7 @@ from datetime import date
 from decimal import Decimal
 
 from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, QRegularExpression, QSortFilterProxyModel, Qt
-from PySide6.QtGui import QColor, QFont, QRegularExpressionValidator
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QRegularExpressionValidator
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QTableView, QVBoxLayout, QWidget)
@@ -330,3 +330,64 @@ def html_table(headers, rows, money_cols=()):
         body += f"<tr>{cells}</tr>"
     return f'<table cellspacing="0" cellpadding="4" border="1" style="border-collapse:collapse">' \
            f'<tr style="background:#1F4E78;color:white">{h}</tr>{body}</table>'
+
+
+class TrendChart(QWidget):
+    """Simple line chart (no extra libraries): series = [(label, color, [values])], x labels."""
+
+    def __init__(self, title=""):
+        super().__init__()
+        self.title, self.labels, self.series = title, [], []
+        self.setMinimumHeight(210)
+
+    def set_data(self, labels, series):
+        self.labels, self.series = labels, series
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor("#ffffff"))
+        w, h = self.width(), self.height()
+        left, right, top, bottom = 90, 20, 28, 34
+        p.setPen(QColor("#1F4E78"))
+        f = p.font()
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(left, 18, self.title)
+        f.setBold(False)
+        f.setPointSizeF(max(7.0, f.pointSizeF() - 1))
+        p.setFont(f)
+        vals = [float(v) for _, _, data in self.series for v in data]
+        if not vals or not self.labels:
+            p.drawText(left, h // 2, "No data")
+            return
+        lo, hi = min(vals), max(vals) or 1.0
+        pad = (hi - lo) * 0.15 or abs(hi) * 0.1 or 1.0
+        lo, hi = (max(0.0, lo - pad) if lo >= 0 else lo - pad), hi + pad
+        span = hi - lo or 1.0
+        ph, pw = h - top - bottom, w - left - right
+        y = lambda v: top + ph - (float(v) - lo) / span * ph
+        x = lambda i: left + (pw * i / max(1, len(self.labels) - 1))
+        p.setPen(QPen(QColor("#E5E7EB"), 1))
+        for k in range(5):
+            gv = lo + span * k / 4
+            yy = y(gv)
+            p.drawLine(left, int(yy), w - right, int(yy))
+            p.setPen(QColor("#6B7280"))
+            p.drawText(4, int(yy) + 4, f"{gv / 1e7:,.2f} Cr")
+            p.setPen(QPen(QColor("#E5E7EB"), 1))
+        p.setPen(QColor("#6B7280"))
+        for i, lab in enumerate(self.labels):
+            if i % max(1, len(self.labels) // 6) == 0 or i == len(self.labels) - 1:
+                p.drawText(int(x(i)) - 22, h - 12, lab)
+        for n, (name, color, data) in enumerate(self.series):
+            p.setPen(QPen(QColor(color), 2.4))
+            pts = [(x(i), y(v)) for i, v in enumerate(data)]
+            for a, b in zip(pts, pts[1:]):
+                p.drawLine(int(a[0]), int(a[1]), int(b[0]), int(b[1]))
+            for a in pts:
+                p.drawEllipse(int(a[0]) - 2, int(a[1]) - 2, 4, 4)
+            p.drawLine(w - right - 190 + n * 95, 14, w - right - 172 + n * 95, 14)
+            p.setPen(QColor("#374151"))
+            p.drawText(w - right - 168 + n * 95, 18, name)

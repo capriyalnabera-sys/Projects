@@ -130,6 +130,18 @@ def self_test(app, win, svc) -> int:
         lines_out.append(f"April 2027 journals: {len(lines)} lines, debit {dr}, credit {cr}")
         if dr != cr or not lines:
             raise RuntimeError("journals not balanced")
+        import tempfile
+        from lease_app.reports import build_pack
+        from lease_app.report_export import export_excel, export_pdf
+        pack = build_pack(svc, date(2027, 4, 1), date(2028, 3, 1))
+        out = Path(tempfile.mkdtemp())
+        export_pdf(pack, out / "disclosures.pdf")
+        export_excel(pack, out / "disclosures.xlsx")
+        failed = [d for d, ok, _ in pack.checks if not ok]
+        if failed or (out / "disclosures.pdf").read_bytes()[:5] != b"%PDF-":
+            raise RuntimeError(f"disclosure pack failed: {failed}")
+        lines_out.append(f"Disclosure pack FY 2027-28: {len(pack.tables)} tables, PDF and Excel written, "
+                         f"{len(pack.checks)} internal checks OK")
         for name, _ in SECTIONS:
             win.goto(name)
             app.processEvents()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -18,7 +19,7 @@ from ..engine.decimal_utils import D, ZERO, fmt_inr
 from ..engine.journals import DEFAULT_ACCOUNTS, JOURNAL_TYPES
 from ..excel import workbook as xl
 from ..registers import REGISTERS, parse_date
-from .widgets import (RecordDialog, SearchableTable, button, confirm, error, fmt_value, hbox, html_table, info,
+from .widgets import (RecordDialog, SearchableTable, TrendChart, button, confirm, error, fmt_value, hbox, html_table, info,
                       kpi_card, open_file_dialog, save_file_dialog)
 
 MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
@@ -80,16 +81,18 @@ class MonthPicker(QWidget):
 # =========================================================================== dashboard
 class DashboardPage(Page):
     title = "Dashboard"
-    subtitle = "Portfolio position as at the selected month end. (Full dashboard and disclosures: Phase 4.)"
+    subtitle = "Portfolio position as at the selected month end, for all entities or one entity."
 
     def __init__(self, app):
         super().__init__(app)
         self.picker = MonthPicker(date(2027, 4, 1))
-        self.root.addWidget(hbox(self.picker, button("Refresh", self.refresh, True)))
+        self.entity = QComboBox()
+        self.root.addWidget(hbox(self.picker, "Entity", self.entity, button("Refresh", self.refresh, True)))
         self.grid = QGridLayout()
         gw = QWidget()
         gw.setLayout(self.grid)
         self.root.addWidget(gw)
+        self.chart = TrendChart("Lease liability and ROU asset - last 12 months")
         tabs = QTabWidget()
         self.expiries = SearchableTable([("lease_id", "Lease ID", ""), ("location", "Location", ""),
                                          ("end", "Lease end", "date"), ("days", "Days to expiry", "int")], search=False)
@@ -97,14 +100,94 @@ class DashboardPage(Page):
                                       ("type", "Type", ""), ("existing", "Existing rent", "money"),
                                       ("revised", "Revised rent", "money")], search=False)
         self.refunds = SearchableTable([("lease_id", "Lease ID", ""), ("ref", "Deposit ref", ""),
-                                        ("date", "Expected refund", "date"), ("amount", "Amount", "money")],
+                                        ("date", "Expected refund", "date"), ("amount", "Amount refundable", "money")],
                                        search=False)
+        tabs.addTab(self.chart, "Trend")
         tabs.addTab(self.expiries, "Upcoming lease expiries (12 months)")
         tabs.addTab(self.escal, "Upcoming rent escalations (6 months)")
         tabs.addTab(self.refunds, "Pending deposit refunds (12 months)")
         self.root.addWidget(tabs, 1)
         self.picker.month.currentIndexChanged.connect(self.refresh)
         self.picker.year.valueChanged.connect(self.refresh)
+        self.entity.currentIndexChanged.connect(self.refresh)
+
+    def ent(self):
+        t = self.entity.currentText()
+        return "" if t in ("", "All entities") else t
+
+    def refresh(self):
+        cur = self.entity.currentText()
+        self.entity.blockSignals(True)
+        self.entity.clear()
+        self.entity.addItems(["All entities"] + self.svc.close.entities())
+        if cur:
+            self.entity.setCurrentText(cur)
+        self.entity.blockSignals(False)
+        m = self.picker.value()
+        ent = self.ent()
+        snap = self.svc.portfolio_snapshot(m, ent)
+        fy = date(m.year if m.month >= 4 else m.year - 1, 4, 1)
+        results = {lid: r for lid, r in self.svc.calculate_all().items() if not ent or r.lease.entity == ent}
+        ytd = lambda k: sum((row.values[k] for r in results.values() for row in r.months if fy <= row.month <= m), ZERO)
+        prov = sum((self._close(r, m, "prov_close") for r in results.values()), ZERO)
+        pend = sum(1 for reg in ("modifications", "terminations") for x in self.repo.list_rows(reg)
+                   if x["approval_status"] in ("Draft", "Pending approval") and x["lease_id"] in results)
+        while self.grid.count():
+            w = self.grid.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        c = snap["counts"]
+        cards = [
+            ("Active leases", str(c["Active"]), f"New this month: {c['New']} | Not yet commenced: {c['Not commenced']}"),
+            ("Expired / terminated", f"{c['Expired']} / {c['Terminated']}", f"Modified this month: {c['Modified']}"),
+            ("Pending approvals", str(pend), "Modifications / terminations awaiting approval"),
+            ("ROU asset (net)", fmt_inr(snap["rou"], 0), f"Restoration provision {fmt_inr(prov, 0)}"),
+            ("Lease liability", fmt_inr(snap["liability"], 0),
+             f"Current {fmt_inr(snap['current'], 0)} | Non-current {fmt_inr(snap['non_current'], 0)}"),
+            ("Security deposits (carrying)", fmt_inr(snap["sd_carrying"], 0),
+             f"Refundable {fmt_inr(snap['sd_nominal'], 0)}"),
+            ("Depreciation", fmt_inr(snap["depreciation"], 0), f"Year to date {fmt_inr(ytd('rou_depreciation'), 0)}"),
+            ("Interest on lease liability", fmt_inr(snap["interest"], 0),
+             f"Year to date {fmt_inr(ytd('liab_interest'), 0)} | SD income {fmt_inr(snap['sd_unwinding'], 0)}"),
+            ("Lease rentals due", fmt_inr(snap["rent"], 0), f"Year to date {fmt_inr(ytd('rent_eligible'), 0)}"),
+            self._recon_card(m),
+        ]
+        for i, (t, v, sub) in enumerate(cards):
+            self.grid.addWidget(kpi_card(t, v, sub), i // 4, i % 4)
+        months = [add_months(m, -k) for k in range(11, -1, -1)]
+        liab = [sum((self._close(r, x, "liab_close") for r in results.values()), ZERO) for x in months]
+        rou = [sum((self._close(r, x, "rou_close") for r in results.values()), ZERO) for x in months]
+        self.chart.set_data([x.strftime("%b-%y") for x in months],
+                            [("Liability", "#2E75B6", liab), ("ROU", "#F59E0B", rou)])
+        exp, esc, refs = [], [], []
+        for lid, res in results.items():
+            v = res.versions[-1]
+            terminated = any(e.kind == "TERMINATION" for e in res.events)
+            if not terminated and m <= v.end_date <= add_months(m, 12):
+                exp.append({"lease_id": lid, "location": res.lease.location, "end": v.end_date,
+                            "days": (v.end_date - m).days})
+            for s_ in v.steps:
+                if m <= s_.step_date < add_months(m, 6) and not terminated:
+                    esc.append({"lease_id": lid, "date": s_.step_date, "type": s_.esc_type,
+                                "existing": s_.existing_rent, "revised": s_.revised_rent})
+            for t in res.deposit_tranches:
+                nominal = res.deposit_monthly.get(t["ref"], {}).get(m, (ZERO, ZERO))[1]
+                if nominal > 0 and m <= t["current_refund_date"] <= add_months(m, 12):
+                    refs.append({"lease_id": lid, "ref": t["ref"], "date": t["current_refund_date"],
+                                 "amount": nominal})
+        self.expiries.set_rows(sorted(exp, key=lambda r: r["end"]))
+        self.escal.set_rows(sorted(esc, key=lambda r: r["date"]))
+        self.refunds.set_rows(sorted(refs, key=lambda r: r["date"]))
+
+    @staticmethod
+    def _close(res, m, key):
+        best = None
+        for r in res.months:
+            if r.month <= m:
+                best = r
+            else:
+                break
+        return best.values[key] if best else ZERO
 
     def _recon_card(self, m):
         rows = self.svc.db.query("SELECT status, difference FROM gl_recon WHERE month=? AND entity=''", (ym(m),))
@@ -114,54 +197,6 @@ class DashboardPage(Page):
         total = sum((abs(D(r["difference"])) for r in rows if r["difference"] and r["status"] != "Matched"), ZERO)
         return ("GL reconciliation differences", fmt_inr(total, 0),
                 f"{len(open_)} unexplained | month {self.svc.close.status(m)}")
-
-    def refresh(self):
-        m = self.picker.value()
-        snap = self.svc.portfolio_snapshot(m)
-        while self.grid.count():
-            w = self.grid.takeAt(0).widget()
-            if w:
-                w.deleteLater()
-        c = snap["counts"]
-        cards = [
-            ("Active leases", str(c["Active"]), f"New this month: {c['New']}"),
-            ("Expired / terminated", f"{c['Expired']} / {c['Terminated']}", f"Modified this month: {c['Modified']}"),
-            ("Not yet commenced", str(c["Not commenced"]), ""),
-            ("ROU asset (net)", fmt_inr(snap["rou"], 0), ""),
-            ("Lease liability", fmt_inr(snap["liability"], 0),
-             f"Current {fmt_inr(snap['current'], 0)} | Non-current {fmt_inr(snap['non_current'], 0)}"),
-            ("Security deposits (carrying)", fmt_inr(snap["sd_carrying"], 0), f"Nominal {fmt_inr(snap['sd_nominal'], 0)}"),
-            ("Depreciation (month)", fmt_inr(snap["depreciation"], 0), ""),
-            ("Interest (month)", fmt_inr(snap["interest"], 0), f"SD unwinding {fmt_inr(snap['sd_unwinding'], 0)}"),
-            ("Lease rentals due (month)", fmt_inr(snap["rent"], 0), ""),
-            self._recon_card(m),
-        ]
-        for i, (t, v, s) in enumerate(cards):
-            self.grid.addWidget(kpi_card(t, v, s), i // 3, i % 3)
-        results = self.svc.calculate_all()
-        exp, esc, refs = [], [], []
-        for lid, res in results.items():
-            v = res.versions[-1]
-            terminated = any(e.kind == "TERMINATION" for e in res.events)
-            if not terminated and m <= v.end_date <= add_months(m, 12):
-                exp.append({"lease_id": lid, "location": res.lease.location, "end": v.end_date,
-                            "days": (v.end_date - m).days})
-            for ver in res.versions[-1:]:
-                for s in ver.steps:
-                    if m <= s.step_date < add_months(m, 6) and not terminated:
-                        esc.append({"lease_id": lid, "date": s.step_date, "type": s.esc_type,
-                                    "existing": s.existing_rent, "revised": s.revised_rent})
-            for dm in res.lease.deposits:
-                if dm.kind == "Refund":
-                    continue
-                rd = dm.expected_refund_date or res.versions[-1].end_date
-                refunded = sum((x.amount for x in res.lease.deposits if x.kind == "Refund"), ZERO)
-                if m <= rd <= add_months(m, 12) and refunded < sum((x.amount for x in res.lease.deposits
-                                                                    if x.kind != "Refund"), ZERO):
-                    refs.append({"lease_id": lid, "ref": dm.ref, "date": rd, "amount": dm.amount})
-        self.expiries.set_rows(sorted(exp, key=lambda r: r["end"]))
-        self.escal.set_rows(sorted(esc, key=lambda r: r["date"]))
-        self.refunds.set_rows(sorted(refs, key=lambda r: r["date"]))
 
 
 # =========================================================================== generic register page
@@ -789,6 +824,7 @@ class MonthlyAccountingPage(Page):
         self.status.setObjectName("batchStatus")
         self.root.addWidget(hbox(self.picker, button("Generate monthly entries", self.generate, True),
                                  button("Regenerate draft", self.regenerate), button("Approve", self.approve),
+                                 button("Revert to draft", self.revert),
                                  button("Mark as posted", self.post), button("Export Excel / ERP", self.export),
                                  None, self.status))
         self.f_lease, self.f_entity, self.f_loc, self.f_type, self.f_status = (QComboBox() for _ in range(5))
@@ -933,6 +969,18 @@ class MonthlyAccountingPage(Page):
 
     def approve(self):
         self._status("Approved")
+
+    def revert(self):
+        m = self.picker.value()
+        reason, ok = QInputDialog.getText(self, "Revert to draft", f"Reason for returning the approved journals of "
+                                                                     f"{m:%B %Y} to Draft:")
+        if not ok:
+            return
+        try:
+            self.svc.set_batch_status(m, "Draft", reason)
+        except ValidationError as e:
+            return error(self, "Revert to draft", "\n".join(e.errors))
+        self.refresh()
 
     def post(self):
         self._status("Posted")
@@ -1163,14 +1211,102 @@ class ClosurePage(Page):
 
 
 class ReportsPage(Page):
-    title = "Reports"
-    subtitle = "Available now: consolidated schedules and journal exports. Ind AS 116 disclosures and PDF: Phase 4."
+    title = "Reports - Ind AS 116 Disclosures"
+    subtitle = ("Choose the reporting period and entity, preview the disclosures, then export to Excel or PDF. All "
+                "figures come from the lease schedules (the same numbers as the journals); internal checks confirm "
+                "every movement table rolls forward.")
 
     def __init__(self, app):
         super().__init__(app)
-        self.root.addWidget(hbox(button("Consolidated liability / ROU / deposit schedules (Excel)", self.sched, True),
+        self.p_from = MonthPicker(date(2027, 4, 1))
+        self.p_to = MonthPicker(date(2028, 3, 1))
+        self.entity = QComboBox()
+        self.root.addWidget(hbox("From", self.p_from, "To", self.p_to, "Entity", self.entity,
+                                 button("Current financial year", self.set_fy),
+                                 button("Preview", self.preview, True), button("Export Excel", self.to_excel),
+                                 button("Export PDF", self.to_pdf)))
+        self.root.addWidget(hbox(button("Consolidated liability / ROU / deposit schedules (Excel)", self.sched),
                                  button("Export all master data (Excel)", self.master)))
-        self.root.addStretch(1)
+        self.tabs = QTabWidget()
+        self.root.addWidget(self.tabs, 1)
+        self.pack = None
+
+    def refresh(self):
+        cur = self.entity.currentText()
+        self.entity.blockSignals(True)
+        self.entity.clear()
+        self.entity.addItems(["All entities"] + self.svc.close.entities())
+        if cur:
+            self.entity.setCurrentText(cur)
+        self.entity.blockSignals(False)
+        if self.pack is None:
+            self.preview()
+
+    def set_fy(self):
+        m = self.p_to.value()
+        fy = date(m.year if m.month >= 4 else m.year - 1, 4, 1)
+        self.p_from.month.setCurrentIndex(3)
+        self.p_from.year.setValue(fy.year)
+        self.p_to.month.setCurrentIndex(2)
+        self.p_to.year.setValue(fy.year + 1)
+        self.preview()
+
+    def build(self):
+        from ..reports import build_pack
+        ent = self.entity.currentText()
+        return build_pack(self.svc, self.p_from.value(), self.p_to.value(), "" if ent in ("", "All entities") else ent)
+
+    def preview(self):
+        from ..report_export import money
+        try:
+            self.pack = self.build()
+        except ValueError as exc:
+            return error(self, "Reports", str(exc))
+        self.tabs.clear()
+        chk = "".join(f"<tr><td>{d}</td><td style='color:{'#2E7D32' if ok else '#C00000'}'>"
+                      f"{'OK' if ok else 'CHECK - ' + det}</td></tr>" for d, ok, det in self.pack.checks)
+        w = QTextBrowser()
+        w.setHtml(f"<h3>{self.pack.company} - Ind AS 116 lease disclosures</h3><p>Period {self.pack.start:%B %Y} to "
+                  f"{self.pack.end:%B %Y} - {self.pack.entity or 'all entities'}</p><h4>Internal checks</h4>"
+                  f"<table cellpadding='4' border='1' style='border-collapse:collapse'>{chk}</table>")
+        self.tabs.addTab(w, "Checks")
+        for t in self.pack.tables:
+            head = "".join(f"<th>{h}</th>" for h in t.headers)
+            body = ""
+            for i, row in enumerate(t.rows):
+                cells = "".join(
+                    f"<td align='right'>{money(v)}</td>" if isinstance(v, Decimal) and j >= t.money_from
+                    else f"<td>{'&nbsp;' * 4 if str(v).startswith('  ') else ''}{str(v).strip()}</td>"
+                    for j, v in enumerate(row))
+                style = " style='font-weight:bold;background:#DDEBF7'" if i in t.total_rows else ""
+                body += f"<tr{style}>{cells}</tr>"
+            w = QTextBrowser()
+            w.setHtml(f"<h3>{t.title}</h3><table cellspacing='0' cellpadding='4' border='1' "
+                      f"style='border-collapse:collapse'><tr style='background:#1F4E78;color:white'>{head}</tr>{body}"
+                      f"</table><p style='color:#555'>{t.note}</p>")
+            short = {"summary": "Summary", "rou": "ROU assets", "liability": "Lease liability", "maturity": "Maturity",
+                     "pnl": "Profit or loss", "cash": "Cash flows", "additions": "Additions",
+                     "changes": "Modifications / terminations", "deposits": "Deposits", "restoration": "Restoration",
+                     "register": "Register"}
+            self.tabs.addTab(w, t.title.split(".")[0] + ". " + short.get(t.key, t.key))
+
+    def _name(self, ext):
+        return f"IndAS116_Disclosures_{self.p_from.value():%Y-%m}_to_{self.p_to.value():%Y-%m}.{ext}"
+
+    def to_excel(self):
+        from ..report_export import export_excel
+        path = save_file_dialog(self, "Export disclosures", self._name("xlsx"))
+        if path:
+            export_excel(self.build(), path)
+            info(self, "Exported", path)
+
+    def to_pdf(self):
+        from ..report_export import export_pdf
+        path = save_file_dialog(self, "Export disclosures (PDF)", self._name("pdf"), "PDF files (*.pdf)")
+        if path:
+            export_pdf(self.build(), path)
+            info(self, "Exported", path)
+            open_path(path)
 
     def sched(self):
         path = save_file_dialog(self, "Export", "Consolidated_Lease_Schedules.xlsx")
@@ -1265,6 +1401,11 @@ class SettingsPage(Page):
                "approval_threshold": self.threshold.text(), "erp_journal_source": self.source.text(),
                "recon_tolerance": self.tolerance.text().strip() or "1.00"}
         changed = {k: v for k, v in new.items() if s.get(k) != v}
+        try:
+            if D(new["recon_tolerance"]) < 0:
+                raise ValueError
+        except ValueError:
+            return error(self, "Settings", "GL reconciliation tolerance must be a number (e.g. 1.00)")
         locked = {"time_basis", "rate_basis", "default_deposit_rate"} & set(changed)
         closed = self.svc.close.latest_closed()
         if locked and closed:

@@ -749,10 +749,16 @@ def s22_24_gl_recon_and_closure():
     svc.repo.save("lease_master", dict(lease, address="New address"), "test", original_key="L0001")
     record(23, "Month closure", "Non-accounting field (address) still editable", inp, "New address".__len__(),
            len(svc.repo.get("lease_master", "L0001")["address"]))
-    svc.repo.save("escalations", {"lease_id": "L0001", "effective_date": "2028-04-15", "escalation_type": "Percentage",
-                                  "escalation_pct": "2", "frequency_months": "0"}, "future change")
-    record(23, "Month closure", "Change dated after the closed period allowed (1 = saved)", inp, 1,
-           int(any(r["effective_date"] == "2028-04-15" for r in svc.repo.list_rows("escalations", "L0001"))))
+    record(23, "Month closure", "Future-dated escalation on a lease that commenced before the close refused "
+                                "(restates closed months)", inp, 1, refused(lambda: svc.repo.save(
+        "escalations", {"lease_id": "L0001", "effective_date": "2028-04-15", "escalation_type": "Percentage",
+                        "escalation_pct": "2", "frequency_months": "0"}, "future change")))
+    svc.repo.save("modifications", {"mod_ref": "MOD-T23", "lease_id": "L0002", "effective_date": "2027-07-01",
+                                    "modification_type": "Rent change", "revised_monthly_rent": "300000",
+                                    "keep_existing_escalations": "Yes", "separate_lease": "No",
+                                    "area_reduction_pct": "0"}, "future modification")
+    record(23, "Month closure", "Modification dated after the closed period allowed (1 = saved)", inp, 1,
+           int(svc.repo.get("modifications", "MOD-T23") is not None))
 
     # ---- reopen
     inp = "Reopen April 2027 with approval"
@@ -774,6 +780,256 @@ def s22_24_gl_recon_and_closure():
            int(svc.batch(apr)["version"]))
     record(24, "Month reopening", "Regenerated journals balance", inp, sum((l.debit for l in new_lines), Dec(0)),
            sum((l.credit for l in new_lines), Dec(0)))
+    db.close()
+
+
+# ============================================================================ Phase 4 - disclosures
+class _FakeRepo:
+    def __init__(self, cats):
+        self.cats = cats
+
+    def list_rows(self, reg, *a, **k):
+        return [{"lease_id": l, "lease_category": c} for l, c in self.cats.items()]
+
+
+class _FakeDb:
+    def settings(self):
+        return {"company_name": "Test Co"}
+
+
+class _FakeSvc:
+    """Minimal service for the disclosure builder: results of chosen leases only."""
+    def __init__(self, results, cats):
+        self._r, self.repo, self.db = results, _FakeRepo(cats), _FakeDb()
+
+    def calculate_all(self):
+        return self._r
+
+
+def s39_43_disclosures():
+    from lease_app.reports import build_pack
+    res = calculate_lease(lease())                      # 60 x 1,00,000 advance from Apr-2025, IBR 10%
+    svc = _FakeSvc({"T": res}, {"T": "Office"})
+    L0 = res.summary["initial_liability"]
+    # ---- 39 maturity analysis at 30-Apr-2027 (25 payments made, 35 remaining)
+    pack = build_pack(svc, date(2027, 4, 1), date(2027, 4, 1))
+    mat = {r[0]: r[1] for r in next(t for t in pack.tables if t.key == "maturity").rows}
+    l_25 = rollforward(L0, {k: Dec(100000) for k in range(60)}, 10, 25, "Advance")
+    inp = "60 x 1,00,000 monthly in advance from Apr-2025; maturity as at 30-Apr-2027"
+    record(39, "Maturity analysis", "Not later than 1 year = 12 payments", inp, 1200000, mat["Not later than 1 year"])
+    record(39, "Maturity analysis", "1 - 2 years = 12 payments", inp, 1200000, mat["1 - 2 years"])
+    record(39, "Maturity analysis", "2 - 3 years = 11 payments (to Mar-2030)", inp, 1100000, mat["2 - 3 years"])
+    record(39, "Maturity analysis", "Future finance charges = 35,00,000 - liability", inp, -(3500000 - l_25),
+           mat["Less: future finance charges"])
+    # ---- 40 financial-year amounts FY 2026-27 (months 13-24)
+    pack = build_pack(svc, date(2026, 4, 1), date(2027, 3, 1))
+    l12 = rollforward(L0, {k: Dec(100000) for k in range(60)}, 10, 12, "Advance")
+    l24 = rollforward(L0, {k: Dec(100000) for k in range(60)}, 10, 24, "Advance")
+    interest = l24 - l12 + 1200000
+    T = {t.key: {r[0]: r[-1] for r in t.rows} for t in pack.tables}
+    inp = "Same lease, FY 2026-27"
+    record(40, "Disclosure amounts (FY)", "Interest expense = L(24) - L(12) + payments", inp, interest,
+           T["pnl"]["Interest expense on lease liabilities"])
+    record(40, "Disclosure amounts (FY)", "Depreciation = ROU / 60 x 12", inp, q2(L0) / 5,
+           T["pnl"]["Depreciation on ROU - total"], Dec("0.05"))
+    record(40, "Disclosure amounts (FY)", "Total cash outflow = 12 x 1,00,000", inp, 1200000,
+           T["cash"]["Total cash outflow for leases (Ind AS 116.53(g))"])
+    record(40, "Disclosure amounts (FY)", "Principal portion = payments - interest", inp, 1200000 - interest,
+           T["cash"]["  Payment of principal portion of lease liabilities (financing)"], Dec("0.05"))
+    record(40, "Disclosure amounts (FY)", "Closing liability = L(24)", inp, l24, T["liability"]["Closing balance"])
+    record(40, "Disclosure amounts (FY)", "Liability movement and ROU movement roll forward (failed checks)", inp, 0,
+           sum(1 for _, ok, _ in pack.checks if not ok))
+    # ---- 41 weighted average IBR of new leases
+    a = calculate_lease(lease(lease_id="A", commencement=date(2026, 4, 1), end_date=date(2031, 3, 31),
+                              annual_rate=Dec(9)))
+    b = calculate_lease(lease(lease_id="B", commencement=date(2026, 7, 1), end_date=date(2029, 6, 30),
+                              monthly_rent=Dec(50000), timing="Arrears", annual_rate=Dec(11)))
+    pack = build_pack(_FakeSvc({"A": a, "B": b}, {"A": "Office", "B": "Warehouse"}), date(2026, 4, 1),
+                      date(2027, 3, 1))
+    i9, i11 = Dec(9) / 1200, Dec(11) / 1200
+    la = Dec(100000) * (1 - (1 / (1 + i9)) ** 60) / (1 - 1 / (1 + i9))     # annuity due
+    lb = Dec(50000) * (1 - (1 + i11) ** -36) / i11                            # ordinary annuity
+    wavg = (q2(la) * 9 + q2(lb) * 11) / (q2(la) + q2(lb))
+    tot = next(t for t in pack.tables if t.key == "additions").rows[-1]
+    inp = "New leases: A 1,00,000 x 60 advance at 9%; B 50,000 x 36 arrears at 11%"
+    record(41, "Weighted average IBR of additions", "Total additions = la + lb", inp, la + lb, tot[6], Dec("0.02"))
+    record(41, "Weighted average IBR of additions", "Weighted IBR = sum(L x IBR) / sum(L)", inp, wavg,
+           Dec(tot[5].split("%")[0]), Dec("0.005"))
+    record(41, "Weighted average IBR of additions", "ROU by class: Office and Warehouse columns present", inp, 3,
+           len(next(t for t in pack.tables if t.key == "rou").headers) - 1)
+    # ---- 42-43 portfolio pack ties to Phase 3 schedule balances; exports
+    from lease_app.db.database import Database
+    from lease_app.sample_data import load_sample_data
+    from lease_app.services import LeaseService
+    from lease_app.report_export import export_excel, export_pdf
+    tmp = tempfile.mkdtemp()
+    db = Database(os.path.join(tmp, "d.sqlite"))
+    real = LeaseService(db)
+    load_sample_data(real.repo)
+    pack = build_pack(real, date(2027, 4, 1), date(2028, 3, 1))
+    sched = real.close.schedule_balances(date(2028, 3, 1))
+    T = {t.key: t for t in pack.tables}
+    rou_net = T["rou"].rows[-1][-1]
+    inp = "11 sample leases, FY 2027-28"
+    record(42, "Disclosures tie to GL reconciliation", "Net ROU = recon gross + accumulated depreciation", inp,
+           sched["ROU_GROSS"] + sched["ROU_ACCDEP"], rou_net)
+    record(42, "Disclosures tie to GL reconciliation", "Lease liability = recon lease liability", inp,
+           -sched["LEASE_LIAB"], {r[0]: r[1] for r in T["liability"].rows}["Closing balance"])
+    record(42, "Disclosures tie to GL reconciliation", "Interest (FY) = recon YTD interest", inp, sched["INT_EXP"],
+           {r[0]: r[1] for r in T["pnl"].rows}["Interest expense on lease liabilities"])
+    record(42, "Disclosures tie to GL reconciliation", "All internal roll-forward checks pass (failed)", inp, 0,
+           sum(1 for _, ok, _ in pack.checks if not ok))
+    pdf, xls = os.path.join(tmp, "d.pdf"), os.path.join(tmp, "d.xlsx")
+    export_pdf(pack, pdf)
+    export_excel(pack, xls)
+    from openpyxl import load_workbook
+    record(43, "Disclosure exports", "PDF created (1 = valid PDF header)", inp, 1,
+           int(open(pdf, "rb").read(5) == b"%PDF-"))
+    record(43, "Disclosure exports", "Excel sheets = cover + 11 tables", inp, 12, len(load_workbook(xls).sheetnames))
+    db.close()
+
+
+def s44_phase3_review_findings():
+    """Regression tests for the issues found in the independent Phase 3 review."""
+    from openpyxl import Workbook
+    from lease_app.db.database import Database
+    from lease_app.db.repository import ValidationError
+    from lease_app.closing import RECON_ACCOUNTS
+    from lease_app.excel import workbook as xlw
+    from lease_app.registers import REGISTERS
+    from lease_app.sample_data import load_sample_data
+    from lease_app.services import LeaseService
+    tmp = tempfile.mkdtemp()
+    db = Database(os.path.join(tmp, "v.sqlite"))
+    svc = LeaseService(db)
+    load_sample_data(svc.repo)
+    me = svc.close
+    apr, may, jun = date(2027, 4, 1), date(2027, 5, 1), date(2027, 6, 1)
+    acc = db.accounts()
+
+    def refused(fn):
+        try:
+            fn()
+            return 0
+        except ValidationError:
+            return 1
+
+    def gl_file(name, month, entity, delta=None):
+        sched = me.schedule_balances(month, entity)
+        wb = Workbook()
+        ws = wb.active
+        ws.append(["Month", "Entity", "Account code", "Account name", "GL closing balance"])
+        for key, label, kind, _ in RECON_ACCOUNTS:
+            ws.append([f"{month:%Y-%m}", entity, acc[key][0], label, float(sched[key] + (delta or {}).get(key, 0))])
+        path = os.path.join(tmp, name)
+        wb.save(path)
+        return path
+
+    def complete(month):
+        me.run_schedules(month)
+        b = svc.batch(month)
+        if b and b["status"] == "Approved":
+            svc.set_batch_status(month, "Draft", "redo")
+        svc.generate_month(month, regenerate=True)
+        me.import_gl(gl_file(f"gl{month:%m}.xlsx", month, ""))
+        if month == date(2027, 4, 1):
+            me.import_gl(gl_file(f"gle{month:%m}.xlsx", month, "ABC Retail Pvt Ltd"))
+        svc.set_batch_status(month, "Approved", "ok")
+        svc.mark_exported(month)
+        for st in me.checklist(month):
+            if st["status"] == "Warning":
+                me.acknowledge(month, st["step"], "reviewed")
+
+    inp = "Independent review of Phase 3 - regression checks"
+    # GL double counting: company-level and entity-level uploads
+    me.import_gl(gl_file("all.xlsx", apr, ""))
+    me.import_gl(gl_file("ent.xlsx", apr, "ABC Retail Pvt Ltd"))
+    rec = {r["account_key"]: r for r in me.reconcile(apr)}
+    record(44, "Phase 3 validation", "Company + entity uploads not double counted (liability difference)", inp, 0,
+           rec["LEASE_LIAB"]["difference"])
+    # export before approval does not complete step 13
+    svc.generate_month(apr)
+    svc.mark_exported(apr)
+    record(44, "Phase 3 validation", "Export of a Draft batch does not complete step 13 (0 = not done)", inp, 0,
+           int(next(x for x in me.checklist(apr) if x["step"] == 13)["ok"]))
+    # stale approved journals are caught (step 9 fails) and can be reverted to draft
+    complete(apr)
+    svc.repo.save("deposits", {"deposit_ref": "SD-V1", "lease_id": "L0001", "movement_type": "Addition",
+                               "movement_date": "2027-04-20", "amount": "50000", "refundable": "Refundable",
+                               "interest_type": "Interest-free", "approval_status": "Approved"}, "late deposit")
+    svc.invalidate()
+    st9 = next(x for x in me.checklist(apr) if x["step"] == 9)
+    record(44, "Phase 3 validation", "Data changed after approval: step 9 fails (1 = failed)", inp, 1,
+           int(st9["status"] == "Failed"))
+    svc.set_batch_status(apr, "Draft", "late deposit")
+    complete(apr)
+    # acknowledgement expires when the warning changes
+    me.run_schedules(apr)
+    svc.repo.save("lease_master", dict(svc.repo.get("lease_master", "L0002"), remarks="changed"), "x",
+                  original_key="L0002")
+    st8 = next(x for x in me.checklist(apr) if x["step"] == 8)
+    if st8["status"] == "Warning":
+        me.acknowledge(apr, 8, "reviewed")
+    me.run_schedules(apr)
+    svc.repo.save("lease_master", dict(svc.repo.get("lease_master", "L0002"), remarks="changed again"), "x",
+                  original_key="L0002")
+    st8 = next(x for x in me.checklist(apr) if x["step"] == 8)
+    record(44, "Phase 3 validation", "New warning after an acknowledgement needs a new review (0 = not ok)", inp, 0,
+           int(st8["ok"]) if st8["status"] == "Warning" else 0)
+    me.run_schedules(apr)
+    complete(apr)
+    me.close(apr)
+    # months close strictly in order; the locked range covers skipped months
+    record(44, "Phase 3 validation", "June cannot be closed before May (1 = refused)", inp, 1,
+           refused(lambda: me.close(jun)))
+    record(44, "Phase 3 validation", "Closed April: approving its batch again refused", inp, 1,
+           refused(lambda: svc.set_batch_status(apr, "Posted", "x")))
+    # implicit lease-master deposit survives a later movement
+    sd_before = me.schedule_balances(apr)["SD_ASSET"]
+    lease = dict(svc.repo.get("lease_master", "L0007"))
+    db.conn.execute("DELETE FROM deposit_movements WHERE lease_id='L0007'")     # rely on the lease-master deposit
+    db.conn.commit()
+    db.data_version += 1
+    svc.invalidate()
+    sd_implicit = me.schedule_balances(apr)["SD_ASSET"]
+    svc.repo.save("deposits", {"deposit_ref": "SD-V2", "lease_id": "L0007", "movement_type": "Addition",
+                               "movement_date": "2027-09-01", "amount": "10000", "refundable": "Refundable",
+                               "interest_type": "Interest-free", "approval_status": "Approved"}, "addition")
+    svc.invalidate()
+    record(44, "Phase 3 validation", "Later deposit addition leaves the lease-master deposit in place "
+                                     "(closed-month SD unchanged)", inp, sd_implicit, me.schedule_balances(apr)["SD_ASSET"])
+    # Excel import is all-or-nothing when one row hits the closed period
+    bad = os.path.join(tmp, "dep.xlsx")
+    xlw.write_template(REGISTERS["deposits"], bad)
+    from openpyxl import load_workbook
+    wb = load_workbook(bad)
+    ws = wb["Data"]
+    cols = [c.value.replace(" *", "") for c in ws[1]]
+    def row(ref, d):
+        vals = {"Deposit reference": ref, "Lease ID": "L0004", "Movement type": "Addition", "Deposit / refund date": d,
+                "Amount": 1000, "Refundable / Non-refundable": "Refundable",
+                "Interest-free / Interest-bearing": "Interest-free", "Approval status": "Approved"}
+        return [vals.get(c) for c in cols]
+    ws.append(row("SD-OK", "01-10-2027"))
+    ws.append(row("SD-LOCKED", "01-03-2027"))
+    wb.save(bad)
+    res = xlw.import_register(svc.repo, "deposits", bad)
+    record(44, "Phase 3 validation", "Import with one closed-period row imports nothing", inp, 0,
+           int(svc.repo.get("deposits", "SD-OK") is not None))
+    # reopen refused when a later month is approved
+    svc.invalidate()
+    complete(may)
+    record(44, "Phase 3 validation", "Reopen April refused while May journals are approved (1 = refused)", inp, 1,
+           refused(lambda: me.reopen(apr, "CFO", "ref", "reason")))
+    # invalid tolerance does not crash reconciliation
+    db.set_setting("recon_tolerance", "abc", "test")
+    ok = 1
+    try:
+        me.reconcile(may)
+        me.checklist(may)
+    except Exception:
+        ok = 0
+    record(44, "Phase 3 validation", "Invalid tolerance setting handled (1 = no crash)", inp, 1, ok)
     db.close()
 
 
@@ -829,7 +1085,8 @@ ALL = [s01_no_escalation, s02_percentage, s03_absolute, s04_multiple, s05_rent_f
        s27_mid_month_rent_free, s28_mid_month_escalation, s29_30_interest_bearing_deposits, s31_forfeiture,
        s32_33_remeasure_deposit_and_restoration, s34_multiple_modifications, s35_multiple_partial_terminations,
        s36_partial_termination_scales_escalation, s37_full_termination_settlement, s38_approval_workflow,
-       s20_24_portfolio, s22_24_gl_recon_and_closure]
+       s20_24_portfolio, s22_24_gl_recon_and_closure, s39_43_disclosures,
+       s44_phase3_review_findings]
 
 
 def run_all():

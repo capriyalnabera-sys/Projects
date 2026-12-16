@@ -181,7 +181,27 @@ default Rs 1) is *Matched*; any other difference stays *Open* until it is marked
 since inception (verified by test 22), so a difference means a GL entry outside the lease
 application or a lease entry not yet posted.
 
-## 10. Points for Finance to confirm (judgements)
+### Closed-period lock (refined after the Phase 3 validation)
+
+* Months close strictly in sequence; every month up to the latest closed month is locked.
+* Escalation and rent-free terms of a lease that commenced in the closed period cannot be changed (any
+  date), because they are measured from commencement - record a lease modification instead.
+* Deposits, modifications, terminations and GL balances dated after the closed period can be entered.
+* An approved (not posted) journal batch can be reverted to Draft with a reason; step 9 fails if stored
+  journals no longer agree with a fresh calculation.
+
+## 10. Disclosures (Phase 4)
+
+The disclosure pack (Reports) is built from the same monthly schedules as the journals: portfolio
+summary; ROU movement by class (Ind AS 116.53(a), (h), (j)); lease liability movement with current /
+non-current split; maturity analysis of undiscounted lease payments (para 58, Ind AS 107.39) reconciled
+to the liability through future finance charges; amounts in profit or loss (53(a)-(f), gains / losses);
+total cash outflow (53(g)) split into principal and interest (interest = interest accreted in the period,
+capped at the payments); additions with weighted average IBR; modifications and terminations; deposits;
+restoration provision; lease register. Built-in checks confirm each movement table rolls forward and
+the maturity analysis ties to the liability.
+
+## 10a. Points for Finance to confirm (judgements)
 
 1. Time basis (monthly). IBR conversion is settled: IBR ÷ 12.
 2. Treatment of the deposit discount as an addition to the ROU of the same lease, depreciated over

@@ -272,6 +272,17 @@ class Repository:
                 if r and r.get("month") and r["month"] <= f"{closed_end:%Y-%m}":
                     raise ValidationError([msg])
             return
+        if reg.name in ("escalations", "rent_free"):
+            # contractual escalations / rent-free periods are part of the measurement from commencement, so
+            # for a lease that commenced in the closed period any change (whatever its date) restates closed months
+            for r in (new, old):
+                lease = self.get("lease_master", r.get("lease_id")) if r else None
+                if lease and self._d(lease["commencement_date"]) <= closed_end:
+                    raise ValidationError([
+                        f"Lease {lease['lease_id']} commenced in the closed period (up to {closed_end:%B %Y}). Its "
+                        "escalation / rent-free terms are measured from commencement, so changing them would restate "
+                        "closed months. Record the change as a lease modification, or reopen the months first."])
+            return
         fld = LOCK_DATE_FIELD.get(reg.name)
         if not fld:
             return

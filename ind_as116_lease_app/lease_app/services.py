@@ -79,7 +79,9 @@ class LeaseService:
         rent_free = [RentFreePeriod(parse_date(r["start_date"]), parse_date(r["end_date"]),
                                     D(r["waiver_pct"] or 100), r["rent_free_ref"])
                      for r in self.repo.list_rows("rent_free", lid)]
-        if not deps and D(lease.get("security_deposit")) > 0:
+        # the lease-master deposit is the original deposit unless an 'Original' movement is recorded; adding
+        # later movements (additions / refunds) must not make it disappear
+        if not any(d.kind == "Original" for d in deps) and D(lease.get("security_deposit")) > 0:
             deps.append(DepositMovementInput(f"{lid}-SD", parse_date(lease["commencement_date"]), "Original",
                                              D(lease["security_deposit"]), True, True, _opt_dec(default_rate), None))
         return LeaseInput(
@@ -195,8 +197,9 @@ class LeaseService:
         return rows[0] if rows else None
 
     def month_closed(self, month: date) -> bool:
-        rows = self.db.query("SELECT status FROM month_status WHERE month=?", (ym(month),))
-        return bool(rows) and rows[0]["status"] == "Closed"
+        """True for every month inside the closed (locked) period, i.e. up to the latest closed month."""
+        end = self.repo.latest_closed_end()
+        return end is not None and month_start(month) <= end
 
     def preview_month(self, month: date) -> list[JournalLine]:
         accounts = self.db.accounts()
@@ -268,6 +271,18 @@ class LeaseService:
             raise ValidationError([f"{month:%B %Y} is closed - the journal batch cannot be changed."])
         if b["status"] == "Reopened":
             raise ValidationError(["The month was reopened - regenerate the journals first."])
+        if status == "Draft":
+            # controlled step back: an approved (not yet posted) batch can be returned to Draft with a reason
+            if b["status"] != "Approved":
+                raise ValidationError(["Only an Approved batch can be reverted to Draft (posted journals cannot)."])
+            if not reason.strip():
+                raise ValidationError(["A reason is required to revert the batch to Draft"])
+            self.db.execute("UPDATE journal_batches SET status='Draft', approved_at=NULL, approved_by=NULL, "
+                            "exported_at=NULL, exported_by=NULL WHERE month=?", (ym(month),))
+            self.db.execute("UPDATE journal_lines SET status='Draft' WHERE month=?", (ym(month),))
+            self.db.audit("journal_batches", ym(month), "REVERT_TO_DRAFT", {"status": "Approved"},
+                          {"status": "Draft"}, reason)
+            return
         order = ["Draft", "Approved", "Posted"]
         if order.index(status) != order.index(b["status"]) + 1:
             raise ValidationError([f"Batch is {b['status']}; it can only move to the next status in "
@@ -281,8 +296,9 @@ class LeaseService:
                       reason)
 
     def mark_exported(self, month: date):
+        """Month-end step 13 - only an export of the approved / posted batch counts."""
         b = self.batch(month)
-        if not b:
+        if not b or b["status"] not in ("Approved", "Posted"):
             return
         now = datetime.now().isoformat(timespec="seconds")
         self.db.execute("UPDATE journal_batches SET exported_at=?, exported_by=? WHERE month=?",
@@ -290,9 +306,9 @@ class LeaseService:
         self.db.audit("journal_batches", ym(month), "EXPORT", None, {"exported_at": now}, "Journals exported")
 
     # ------------------------------------------------------------------ portfolio summaries
-    def portfolio_snapshot(self, month: date) -> dict:
+    def portfolio_snapshot(self, month: date, entity: str = "") -> dict:
         month = month_start(month)
-        res_all = self.calculate_all()
+        res_all = {k: r for k, r in self.calculate_all().items() if not entity or r.lease.entity == entity}
         out = {k: ZERO for k in ("rou", "liability", "current", "non_current", "sd_carrying", "sd_nominal",
                                  "depreciation", "interest", "rent", "sd_unwinding")}
         counts = {"Active": 0, "Expired": 0, "Terminated": 0, "New": 0, "Modified": 0, "Not commenced": 0}

@@ -229,7 +229,8 @@ def import_register(repo: Repository, reg: Register | str, path, update_existing
             res.errors.append((excel_row, key, f"{reg.field(reg.key).label} '{key}' already exists in the database"))
             continue
         try:
-            repo.validate(reg, dict(raw), is_new=not exists, original_key=key if exists else None)
+            vals = repo.validate(reg, dict(raw), is_new=not exists, original_key=key if exists else None)
+            repo.check_period_lock(reg, vals, repo.get(reg, key) if exists else None)   # all-or-nothing
         except ValidationError as ve:
             for m in ve.errors:
                 res.errors.append((excel_row, key or "", m))

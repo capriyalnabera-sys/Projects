@@ -131,6 +131,11 @@ def main():
     xl.write_all_templates(ROOT / "templates", svc.repo)
     write_demo_note(svc, apr, lines)
     write_sample_gl(svc, apr, ROOT / "sample_data" / "GL_Balances_April_2027_sample.xlsx")
+    from lease_app.reports import build_pack
+    from lease_app.report_export import export_excel, export_pdf
+    pack = build_pack(svc, date(2027, 4, 1), date(2028, 3, 1))
+    export_pdf(pack, out / "IndAS116_Disclosures_FY2027-28.pdf")
+    export_excel(pack, out / "IndAS116_Disclosures_FY2027-28.xlsx")
     db.close()
     for f in (ROOT / "sample_data" / "backups").glob("*"):
         f.unlink()
